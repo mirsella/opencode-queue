@@ -154,6 +154,33 @@ test("v2 loads both plugins and privately replays saved model/agent/variant afte
   assert.ok(events.slice(start).some((event) => event.type === "session.execution.succeeded"))
 })
 
+test("native scheduling commands expose due times and release delayed prompts", { timeout: 30_000 }, async () => {
+  const id = await create()
+  await client.session.command({ sessionID: id, name: "queue:in", text: "2s [queue-test:scheduled]" })
+  const snapshot = await queue.snapshot({ sessionID: id })
+  assert.equal(snapshot.items.length, 0)
+  assert.equal(snapshot.scheduled.length, 1)
+  assert.equal(snapshot.scheduled[0]?.prompt.text, "[queue-test:scheduled]")
+  assert.ok(Number.isSafeInteger(snapshot.scheduled[0]?.dueAt))
+
+  const scheduled = await request("scheduled")
+  await client.session.command({ sessionID: id, name: "queue:after", text: "1s [queue-test:after]" })
+  const delayed = (await queue.snapshot({ sessionID: id })).items[0]
+  assert.deepEqual(delayed?.kind === "prompt" && delayed.after, { delay: 1_000 })
+  const finish = events.length; reply(scheduled); await terminal(id, finish)
+  const after = await request("after")
+  const afterFinish = events.length; reply(after); await terminal(id, afterFinish)
+  assert.equal((await queue.snapshot({ sessionID: id })).scheduled.length, 0)
+
+  const local = new Date(Date.now() + 5 * 60_000)
+  const time = [local.getHours(), local.getMinutes()].map((value) => String(value).padStart(2, "0")).join(":")
+  await client.session.command({ sessionID: id, name: "queue:at", text: `${time} later` })
+  const later = (await queue.snapshot({ sessionID: id })).scheduled[0]
+  assert.equal(later?.prompt.text, "later")
+  assert.equal(later?.dueAt, local.setSeconds(0, 0))
+  await client.session.command({ sessionID: id, name: "queue:clear", text: "" })
+})
+
 test("live selection handoff waits for a tool checkpoint, interrupts the old turn and resumes with the new model", { timeout: 30_000 }, async () => {
   const plugins = await client.plugin.list({ location: { directory } })
   assert.ok(plugins.data.some((plugin) => plugin.id === "queue-port-tests" && plugin.state.status === "active"), JSON.stringify(plugins.data.filter((plugin) => plugin.id === "queue-port-tests")))

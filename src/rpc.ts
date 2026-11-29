@@ -10,16 +10,25 @@ export const PromptSchema = Schema.Struct({
 })
 export const SelectionSchema = Schema.Struct({ agent: Schema.String, model: Schema.Struct({ providerID: Schema.String, id: Schema.String, variant: Schema.optionalKey(Schema.String) }) })
 const Base = { id: Schema.String, selection: SelectionSchema, prompt: PromptSchema }
+const queuedKinds = [
+  { kind: Schema.Literal("prompt") },
+  { kind: Schema.Literal("command"), command: Schema.String },
+  { kind: Schema.Literal("shell"), command: Schema.String },
+  { kind: Schema.Literal("compact") },
+] as const
 const EntrySchema = Schema.Union([
-  Schema.Struct({ ...Base, kind: Schema.Literal("prompt") }),
-  Schema.Struct({ ...Base, kind: Schema.Literal("command"), command: Schema.String }),
-  Schema.Struct({ ...Base, kind: Schema.Literal("shell"), command: Schema.String }),
-  Schema.Struct({ ...Base, kind: Schema.Literal("compact") }),
+  ...queuedKinds.map((kind) => Schema.Struct({
+    ...Base, ...kind,
+    after: Schema.optionalKey(Schema.Struct({ delay: Schema.Int, dueAt: Schema.optionalKey(Schema.Int) })),
+  })),
   Schema.Struct({ ...Base, kind: Schema.Literal("carry"), selection: Schema.optionalKey(SelectionSchema) }),
 ])
-export const StoreSchema = Schema.Struct({ version: Schema.Literal(2), migratedV1: Schema.optionalKey(Schema.Record(Schema.String, Schema.String)), sessions: Schema.Record(Schema.String, Schema.Struct({ items: Schema.Array(EntrySchema), stopped: Schema.Boolean, receipts: Schema.Record(Schema.String, Schema.String) })) })
+const ScheduledEntries = Schema.Array(Schema.Union(
+  queuedKinds.map((kind) => Schema.Struct({ ...Base, ...kind, dueAt: Schema.Int })),
+))
+export const StoreSchema = Schema.Struct({ version: Schema.Literal(2), migratedV1: Schema.optionalKey(Schema.Record(Schema.String, Schema.String)), sessions: Schema.Record(Schema.String, Schema.Struct({ items: Schema.Array(EntrySchema), scheduled: Schema.optionalKey(ScheduledEntries), stopped: Schema.Boolean, receipts: Schema.Record(Schema.String, Schema.String) })) })
 const SnapshotSchema = Schema.Struct({
-  sessionID: Schema.String, items: Schema.Array(EntrySchema), stopped: Schema.Boolean, busy: Schema.Boolean,
+  sessionID: Schema.String, items: Schema.Array(EntrySchema), scheduled: ScheduledEntries, stopped: Schema.Boolean, busy: Schema.Boolean,
   gate: Schema.Literals(["waiting", "ready", "interrupted"]),
   sending: Schema.Array(Schema.String), handoff: Schema.Boolean, error: Schema.optionalKey(Schema.String),
 })
