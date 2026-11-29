@@ -6,6 +6,7 @@ import { once, EventEmitter } from "node:events"
 import { copyFile, cp, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises"
 import { join, resolve } from "node:path"
 import { createHash, randomUUID } from "node:crypto"
+import { setTimeout as delay } from "node:timers/promises"
 import { OpenCode, type V2Event } from "@opencode/client"
 import { QueueRpc } from "../src/rpc.js"
 import { TestRpc } from "./helper-plugin.js"
@@ -69,6 +70,19 @@ const terminal = async (id: string, start: number) => {
 const submit = (sessionID: string, text: string, selection = A, files?: { uri: string }[]) => queue.submit({ sessionID, prompt: { text, ...(files ? { files } : {}) }, selection, requestID: randomUUID() })
 const create = async (selection = A) => (await client.session.create({ agent: selection.agent, model: selection.model, location: { directory } })).id
 
+async function waitForPlugins(directory: string) {
+  const deadline = Date.now() + 10_000
+  const location = { directory }
+  // A location can respond before its plugins finish registering their RPCs.
+  for (;;) {
+    const plugins = await client.plugin.list({ location })
+    if (["opencode-queue", "queue-port-tests"].every((id) =>
+      plugins.data.some((plugin) => plugin.id === id && plugin.state.status === "active"))) return
+    if (Date.now() >= deadline) throw new Error(`Plugins did not become active in ${directory}: ${JSON.stringify(plugins.data)}\n${log.slice(-4_000)}`)
+    await delay(50)
+  }
+}
+
 async function startServer() {
   log = ""
   child = spawn("opencode2", ["serve", "--hostname", "127.0.0.1", "--port", "0", "--print-logs"], { cwd: directory, env: {
@@ -83,7 +97,7 @@ async function startServer() {
   await client.location.get({ location: { directory } })
   queue = makeQueue(client)
   feed = (async () => { for await (const event of client.event.subscribe({ signal: stream.signal })) { events.push(event); changed.emit("change") } })()
-  await client.plugin.check({ location: { directory } })
+  await waitForPlugins(directory)
 }
 async function stopServer() {
   if (!child?.pid) return
@@ -269,6 +283,7 @@ test("moving within a project preserves paused entries and uses the destination 
   await submit(id, "/queue !pwd")
   await client.session.move({ sessionID: id, directory: target })
   await client.session.wait({ sessionID: id })
+  await waitForPlugins(target)
   const scoped = client.rpc(QueueRpc), options = { location: { directory: target } }
   assert.equal((await scoped.snapshot({ sessionID: id }, options)).stopped, true)
   await scoped.submit({ sessionID: id, prompt: { text: "/queue:start" }, selection: A, requestID: randomUUID() }, options)
@@ -287,6 +302,7 @@ test("moving to another project retains the existing queue and its controls", { 
   await copyFile(join(directory, "opencode.json"), join(target, "opencode.json"))
   await submit(id, "/queue:stop"); await submit(id, "/queue [queue-test:other-project]", B)
   await client.session.move({ sessionID: id, directory: target }); await client.session.wait({ sessionID: id })
+  await waitForPlugins(target)
   const moved = client.rpc(QueueRpc), options = { location: { directory: target } }
   const snapshot = await moved.snapshot({ sessionID: id }, options)
   assert.equal(snapshot.stopped, true)
