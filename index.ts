@@ -156,12 +156,21 @@ export default Plugin.define({
           const { snapshot, list } = await engine.submit({ sessionID, requestID: randomUUID(),
             selection: { agent: session.agent, model: encodeModel(session.model) }, prompt: encodePrompt(offsetPrompt(prompt, name)) }, name)
           const waiting = snapshot.items.filter((item) => !snapshot.sending.includes(item.id))
-          const status = `${waiting.length} waiting · ${snapshot.stopped ? "paused" : snapshot.gate === "interrupted" ? "suspended" : "running"}`
-          const message = [status, ...(snapshot.error ? [snapshot.error] : []), ...(list ? waiting.map((item, i) => {
+          const scheduled = snapshot.scheduled
+          const status = `${waiting.length} waiting${scheduled.length ? ` · ${scheduled.length} scheduled` : ""} · ${snapshot.stopped ? "paused" : snapshot.gate === "interrupted" ? "suspended" : "running"}`
+          const describe = (item: Entry) => {
             const selection = item.selection
             const model = selection ? `${selection.agent} · ${selection.model.providerID}/${selection.model.id}${selection.model.variant ? ` (${selection.model.variant})` : ""}` : "source session selection"
-            return `${i + 1}. ${item.kind === "carry" ? "Fresh session" : item.prompt.text || "[attachments]"} · ${model}`
-          }) : [])].join("\n")
+            return `${item.kind === "carry" ? "Fresh session" : item.prompt.text || "[attachments]"} · ${model}`
+          }
+          const time = (dueAt: number) => new Date(dueAt).toLocaleString([], { dateStyle: "medium", timeStyle: "short" })
+          const delay = (item: Entry) => item.kind !== "carry" && item.after
+            ? `⏱ ${item.after.dueAt === undefined ? `wait ${item.after.delay / 1_000}s at front` : time(item.after.dueAt)} · `
+            : ""
+          const message = [status, ...(snapshot.error ? [snapshot.error] : []), ...(list ? [
+            ...waiting.map((item, i) => `${i + 1}. ${delay(item)}${describe(item)}`),
+            ...scheduled.map((item, i) => `${waiting.length + i + 1}. ⏱ ${time(item.dueAt)} · ${describe(item)}`),
+          ] : [])].join("\n")
           await registration.events.emit("report", { sessionID, message, list })
         } })
       })

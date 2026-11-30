@@ -48,10 +48,15 @@ test("first v2 launch migrates paused v1 queues and backs up originals", async (
   assert.match(warning.mock.calls[0]!.arguments[0], /Migrated 1 v1 queue/)
 })
 
-test("shared data restores entries, files, selection and receipts without rewriting", async (t) => {
-  await reset(); await writeJSON(path("queues.json"), saved)
+test("shared data restores waiting and scheduled entries without rewriting", async (t) => {
+  const store = structuredClone(saved)
+  store.sessions.session!.scheduled = [{
+    id: "msg_scheduled", kind: "command", command: "review", dueAt: 1_800_000_000_000,
+    selection, prompt: { text: "/review", files: [{ uri: "file:///image.png" }] },
+  }]
+  await reset(); await writeJSON(path("queues.json"), store)
   const writes = t.mock.method(fs, "rename", async () => { throw new Error("unexpected rewrite") })
-  assert.deepEqual(await loadStore(), saved)
+  assert.deepEqual(await loadStore(), store)
   assert.equal(writes.mock.calls.length, 0)
 })
 

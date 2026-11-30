@@ -6,6 +6,7 @@ import { once, EventEmitter } from "node:events"
 import { copyFile, cp, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises"
 import { join, resolve } from "node:path"
 import { createHash, randomUUID } from "node:crypto"
+import { setTimeout as delay } from "node:timers/promises"
 import { OpenCode, type V2Event } from "@opencode/client"
 import { QueueRpc } from "../src/rpc.js"
 import { TestRpc } from "./helper-plugin.js"
@@ -69,6 +70,19 @@ const terminal = async (id: string, start: number) => {
 const submit = (sessionID: string, text: string, selection = A, files?: { uri: string }[]) => queue.submit({ sessionID, prompt: { text, ...(files ? { files } : {}) }, selection, requestID: randomUUID() })
 const create = async (selection = A) => (await client.session.create({ agent: selection.agent, model: selection.model, location: { directory } })).id
 
+async function waitForPlugins(directory: string) {
+  const deadline = Date.now() + 10_000
+  const location = { directory }
+  // A location can respond before its plugins finish registering their RPCs.
+  for (;;) {
+    const plugins = await client.plugin.list({ location })
+    if (["opencode-queue", "queue-port-tests"].every((id) =>
+      plugins.data.some((plugin) => plugin.id === id && plugin.state.status === "active"))) return
+    if (Date.now() >= deadline) throw new Error(`Plugins did not become active in ${directory}: ${JSON.stringify(plugins.data)}\n${log.slice(-4_000)}`)
+    await delay(50)
+  }
+}
+
 async function startServer() {
   log = ""
   child = spawn("opencode2", ["serve", "--hostname", "127.0.0.1", "--port", "0", "--print-logs"], { cwd: directory, env: {
@@ -83,7 +97,7 @@ async function startServer() {
   await client.location.get({ location: { directory } })
   queue = makeQueue(client)
   feed = (async () => { for await (const event of client.event.subscribe({ signal: stream.signal })) { events.push(event); changed.emit("change") } })()
-  await client.plugin.check({ location: { directory } })
+  await waitForPlugins(directory)
 }
 async function stopServer() {
   if (!child?.pid) return
@@ -152,6 +166,33 @@ test("v2 loads both plugins and privately replays saved model/agent/variant afte
   const assistants = context.filter((message) => message.type === "assistant")
   assert.ok(assistants.some((message) => message.model.id === "b" && message.agent === "plan"), JSON.stringify(assistants))
   assert.ok(events.slice(start).some((event) => event.type === "session.execution.succeeded"))
+})
+
+test("native scheduling commands expose due times and release delayed prompts", { timeout: 30_000 }, async () => {
+  const id = await create()
+  await client.session.command({ sessionID: id, name: "queue:in", text: "2s [queue-test:scheduled]" })
+  const snapshot = await queue.snapshot({ sessionID: id })
+  assert.equal(snapshot.items.length, 0)
+  assert.equal(snapshot.scheduled.length, 1)
+  assert.equal(snapshot.scheduled[0]?.prompt.text, "[queue-test:scheduled]")
+  assert.ok(Number.isSafeInteger(snapshot.scheduled[0]?.dueAt))
+
+  const scheduled = await request("scheduled")
+  await client.session.command({ sessionID: id, name: "queue:after", text: "1s [queue-test:after]" })
+  const delayed = (await queue.snapshot({ sessionID: id })).items[0]
+  assert.deepEqual(delayed?.kind === "prompt" && delayed.after, { delay: 1_000 })
+  const finish = events.length; reply(scheduled); await terminal(id, finish)
+  const after = await request("after")
+  const afterFinish = events.length; reply(after); await terminal(id, afterFinish)
+  assert.equal((await queue.snapshot({ sessionID: id })).scheduled.length, 0)
+
+  const local = new Date(Date.now() + 5 * 60_000)
+  const time = [local.getHours(), local.getMinutes()].map((value) => String(value).padStart(2, "0")).join(":")
+  await client.session.command({ sessionID: id, name: "queue:at", text: `${time} later` })
+  const later = (await queue.snapshot({ sessionID: id })).scheduled[0]
+  assert.equal(later?.prompt.text, "later")
+  assert.equal(later?.dueAt, local.setSeconds(0, 0))
+  await client.session.command({ sessionID: id, name: "queue:clear", text: "" })
 })
 
 test("live selection handoff waits for a tool checkpoint, interrupts the old turn and resumes with the new model", { timeout: 30_000 }, async () => {
@@ -242,6 +283,7 @@ test("moving within a project preserves paused entries and uses the destination 
   await submit(id, "/queue !pwd")
   await client.session.move({ sessionID: id, directory: target })
   await client.session.wait({ sessionID: id })
+  await waitForPlugins(target)
   const scoped = client.rpc(QueueRpc), options = { location: { directory: target } }
   assert.equal((await scoped.snapshot({ sessionID: id }, options)).stopped, true)
   await scoped.submit({ sessionID: id, prompt: { text: "/queue:start" }, selection: A, requestID: randomUUID() }, options)
@@ -260,6 +302,7 @@ test("moving to another project retains the existing queue and its controls", { 
   await copyFile(join(directory, "opencode.json"), join(target, "opencode.json"))
   await submit(id, "/queue:stop"); await submit(id, "/queue [queue-test:other-project]", B)
   await client.session.move({ sessionID: id, directory: target }); await client.session.wait({ sessionID: id })
+  await waitForPlugins(target)
   const moved = client.rpc(QueueRpc), options = { location: { directory: target } }
   const snapshot = await moved.snapshot({ sessionID: id }, options)
   assert.equal(snapshot.stopped, true)

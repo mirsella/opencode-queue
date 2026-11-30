@@ -10,7 +10,26 @@ const A: Selection = { agent: "build", model: { providerID: "test", id: "a", var
 const B: Selection = { agent: "plan", model: { providerID: "test", id: "b", variant: "high" } }
 function deferred<T = void>() { let resolve!: (value: T) => void; const promise = new Promise<T>((done) => { resolve = done }); return { promise, resolve } }
 
-function fixture(restored?: Store) {
+function fakeClock(start = 0) {
+  let now = start, next = 0
+  const timers = new Map<number, { at: number; run: () => void }>()
+  return {
+    now: () => now,
+    set: (run: () => void, delay: number) => { const id = ++next; timers.set(id, { at: now + delay, run }); return id },
+    clear: (handle: unknown) => { timers.delete(handle as number) },
+    advance(ms: number) {
+      now += ms
+      for (const [id, timer] of [...timers].sort((a, b) => a[1].at - b[1].at)) {
+        if (timer.at > now) continue
+        timers.delete(id)
+        timer.run()
+      }
+    },
+    pending: () => timers.size,
+  }
+}
+
+function fixture(restored?: Store, clock = fakeClock()) {
   const signals = new EventEmitter()
   const sessions = new Map<string, Session>([["one", { id: "one", directory: "/project", selection: structuredClone(A) }]])
   const sent: { sessionID: string; item: Entry }[] = [], notices: Notification[] = [], errors: unknown[] = [], actions: string[] = []
@@ -28,7 +47,7 @@ function fixture(restored?: Store) {
     notify: (event) => { notices.push(event); signals.emit("change") },
     log: (error) => { errors.push(error); signals.emit("change") },
   }
-  engine = new QueueEngine(host, restored)
+  engine = new QueueEngine(host, restored, clock)
   const input = (text: string, selection = A, extra: Partial<Input> = {}): Input => ({ sessionID: "one", requestID: randomUUID(), selection: structuredClone(selection), prompt: { text }, ...extra })
   const submit = async (text: string, selection = A, extra: Partial<Input> = {}) => (await engine.submit(input(text, selection, extra))).snapshot
   const wait = (predicate: (snapshot: Snapshot) => boolean, id = "one") => new Promise<Snapshot>((resolve, reject) => {
@@ -39,7 +58,7 @@ function fixture(restored?: Store) {
     }, reject) }
     signals.on("change", check); check()
   })
-  return { engine, host, sessions, sent, notices, errors, actions, input, submit, wait, disk: () => disk }
+  return { engine, host, sessions, sent, notices, errors, actions, input, submit, wait, clock, disk: () => disk }
 }
 
 test("a migrated carry waits while paused and creates its destination with the source selection", async () => {
@@ -102,10 +121,46 @@ test("queue edits parse an optional target and keep the replacement text intact"
   assert.throws(() => edit("/queue:edit 2 use", { files: [{ uri: "file:///image.png", mention: { start: 12, end: 13, text: "2" } }] }), /Mention is outside/)
 })
 
+test("scheduling parses relative delays, local times and mention offsets", () => {
+  const relative = (text: string) => {
+    const parsed = parse({ text })
+    assert.ok("control" in parsed && parsed.control === "queue:in")
+    return parsed
+  }
+  assert.equal(relative("/queue:in 90s go").delay, 90_000)
+  assert.equal(relative("/queue:in 1h30m go").delay, 5_400_000)
+  assert.equal(relative("/queue:in 500ms go").delay, 500)
+  assert.equal(relative("/queue:in 2d go").delay, 172_800_000)
+  assert.equal(relative("/queue:in 1h30m /review diff").prompt.text, "/review diff")
+  for (const text of ["/queue:in", "/queue:in 10m", "/queue:in 0s go", "/queue:in 1w go", "/queue:in 366d go"])
+    assert.throws(() => relative(text))
+  const at = (text: string) => {
+    const parsed = parse({ text })
+    assert.ok("control" in parsed && parsed.control === "queue:at")
+    return parsed
+  }
+  assert.equal(at("/queue:at 14:30 go").minute, 870)
+  assert.equal(at("/queue:at 2:30PM go").minute, 870)
+  assert.equal(at("/queue:at 12:00am go").minute, 0)
+  assert.equal(at("/queue:at 12:00pm go").minute, 720)
+  for (const text of ["/queue:at", "/queue:at 14:30", "/queue:at 24:00 go", "/queue:at 2:60 go", "/queue:at 13:00pm go", "/queue:at 14 go"])
+    assert.throws(() => at(text))
+  const text = "/queue:in 10m use @file"
+  const files = [{ uri: "file:///image.png", mention: { start: text.indexOf("@file"), end: text.length, text: "@file" } }]
+  const parsed = parse({ text, files })
+  assert.ok("control" in parsed && parsed.control === "queue:in")
+  assert.deepEqual(parsed.prompt.files?.[0]?.mention, { start: 4, end: 9, text: "@file" })
+  // Native commands receive the text after "/queue:in " but full-line offsets.
+  const native = { text: "10m use @file", files: [{ uri: "file:///image.png", mention: { start: 18, end: 23, text: "@file" } }] }
+  const scheduled = parse(offsetPrompt(native, "queue:in"), "queue:in")
+  assert.ok("control" in scheduled && scheduled.control === "queue:in")
+  assert.deepEqual(scheduled.prompt.files?.[0]?.mention, { start: 4, end: 9, text: "@file" })
+})
+
 test("suffix queue markers remain literal prompt text", () => {
   for (const text of ["hello /q", "hello /queue"]) {
     const parsed = parse({ text })
-    assert.ok("prompt" in parsed)
+    assert.ok("kind" in parsed)
     assert.equal(parsed.prompt.text, text)
     assert.equal(parsed.delivery, "normal")
   }
@@ -339,6 +394,242 @@ test("front insertion and selective clear validate all indices before mutating",
   await f.submit("/queue:clear 2")
   assert.deepEqual((await f.engine.snapshot("one")).items.map((item) => item.prompt.text), ["zero", "two"])
   await f.engine.dispose()
+})
+
+test("scheduled entries stay out of the queue until due and then append in due order", async () => {
+  const f = fixture()
+  try {
+    await f.submit("/queue:stop")
+    await f.submit("/queue waiting")
+    await f.submit("/queue:in 2h second")
+    await f.submit("/queue:in 1h first")
+    let snapshot = await f.engine.snapshot("one")
+    assert.deepEqual(snapshot.items.map((item) => item.prompt.text), ["waiting"])
+    assert.deepEqual(snapshot.scheduled.map((item) => [item.prompt.text, item.dueAt]), [["second", 7_200_000], ["first", 3_600_000]])
+    f.clock.advance(3_599_999); await f.engine.settled()
+    assert.equal((await f.engine.snapshot("one")).items.length, 1)
+    f.clock.advance(3_600_001); await f.engine.settled()
+    snapshot = await f.engine.snapshot("one")
+    assert.deepEqual(snapshot.items.map((item) => item.prompt.text), ["waiting", "first", "second"])
+    assert.equal(snapshot.scheduled.length, 0)
+    assert.equal("dueAt" in snapshot.items[1]!, false)
+    assert.equal(f.sent.length, 0)
+    await f.submit("/queue:start"); await f.engine.settled()
+    assert.deepEqual(f.sent.map(({ item }) => item.prompt.text), ["waiting"])
+  } finally { await f.engine.dispose() }
+  assert.equal(f.clock.pending(), 0)
+})
+
+test("overdue schedules promote on restore, and queue:at targets the next local time", async () => {
+  const start = new Date(2026, 0, 1, 14, 0, 0).getTime()
+  const clock = fakeClock(start)
+  const f = fixture({ version: 2, sessions: { one: { stopped: true, receipts: {}, items: [], scheduled: [
+    { id: "msg_due", kind: "prompt", selection: A, prompt: { text: "due" }, dueAt: start - 1_000 },
+    { id: "msg_future", kind: "prompt", selection: A, prompt: { text: "future" }, dueAt: start + 60_000 },
+  ] } } }, clock)
+  try {
+    clock.advance(0); await f.engine.settled()
+    let snapshot = await f.engine.snapshot("one")
+    assert.deepEqual(snapshot.items.map((item) => item.prompt.text), ["due"])
+    assert.deepEqual(snapshot.scheduled.map((item) => item.prompt.text), ["future"])
+    await f.submit("/queue:at 13:00 early")
+    await f.submit("/queue:at 3:30PM later")
+    snapshot = await f.engine.snapshot("one")
+    const [early, later] = snapshot.scheduled.slice(-2)
+    assert.equal(new Date(early!.dueAt).getDate(), 2)
+    assert.equal(new Date(early!.dueAt).getHours(), 13)
+    assert.equal(new Date(later!.dueAt).getDate(), 1)
+    assert.equal(new Date(later!.dueAt).getHours(), 15)
+    assert.equal(new Date(later!.dueAt).getMinutes(), 30)
+    const input = f.input("/queue:in 1h once")
+    await f.engine.submit(input)
+    await f.engine.submit(input)
+    assert.equal((await f.engine.snapshot("one")).scheduled.filter((item) => item.prompt.text === "once").length, 1)
+    await assert.rejects(f.engine.submit({ ...input, prompt: { text: "/queue:in 2h changed" } }), /reused with different input/)
+    await assert.rejects(f.submit("/queue:in 5m /queue:stop"), /cannot be queue commands/)
+  } finally { await f.engine.dispose() }
+})
+
+test("queue:at uses the next actual occurrence across daylight-saving changes", async () => {
+  const previousTZ = process.env.TZ
+  process.env.TZ = "America/New_York"
+  try {
+    for (const [now, time, due] of [
+      ["2026-11-01T01:45:00-04:00", "01:30", "2026-11-01T01:30:00-05:00"],
+      ["2026-03-08T01:00:00-05:00", "02:30", "2026-03-09T02:30:00-04:00"],
+    ] as const) {
+      const f = fixture(undefined, fakeClock(Date.parse(now)))
+      try {
+        const snapshot = await f.submit(`/queue:at ${time} scheduled`)
+        assert.equal(snapshot.scheduled[0]?.dueAt, Date.parse(due))
+      } finally { await f.engine.dispose() }
+    }
+  } finally {
+    if (previousTZ === undefined) delete process.env.TZ
+    else process.env.TZ = previousTZ
+  }
+})
+
+test("a failed promotion retries without suspending replay", async () => {
+  const f = fixture()
+  try {
+    await f.submit("/queue:in 1s scheduled")
+    const persist = f.host.persist
+    f.host.persist = async () => { throw new Error("disk unavailable") }
+    f.clock.advance(1_000)
+    await f.engine.settled()
+    const snapshot = await f.engine.snapshot("one")
+    assert.equal(snapshot.gate, "waiting")
+    assert.equal(snapshot.scheduled.length, 1)
+    assert.equal(f.sent.length, 0)
+    assert.equal(f.errors.length, 1)
+
+    f.host.persist = persist
+    f.clock.advance(5_000)
+    await f.engine.settled()
+    assert.deepEqual(f.sent.map(({ item }) => item.prompt.text), ["scheduled"])
+  } finally { await f.engine.dispose() }
+})
+
+test("a due entry releases while the session is idle after a restart", async () => {
+  const clock = fakeClock(1_000)
+  const f = fixture({ version: 2, sessions: { one: { stopped: false, receipts: {}, items: [], scheduled: [
+    { id: "msg_due", kind: "prompt", selection: A, prompt: { text: "due" }, dueAt: 1_000 },
+  ] } } }, clock)
+  try {
+    clock.advance(0); await f.engine.settled()
+    assert.deepEqual(f.sent.map(({ item }) => item.prompt.text), ["due"])
+  } finally { await f.engine.dispose() }
+})
+
+test("clear and apply_model include scheduled entries", async () => {
+  const f = fixture()
+  try {
+    await f.submit("/queue:stop")
+    await f.submit("/queue waiting")
+    await f.submit("/queue:in 1h scheduled", B)
+    await f.submit("/queue:apply_model", { agent: "other", model: { providerID: "replacement", id: "new" } })
+    let snapshot = await f.engine.snapshot("one")
+    assert.equal(snapshot.scheduled[0]!.selection.model.id, "new")
+    assert.equal(f.clock.pending(), 1)
+    await assert.rejects(f.submit("/queue:clear 3"), /out of range/)
+    await f.submit("/queue:clear 2")
+    snapshot = await f.engine.snapshot("one")
+    assert.equal(snapshot.items.length, 1)
+    assert.equal(snapshot.scheduled.length, 0)
+    assert.equal(f.clock.pending(), 0)
+  } finally { await f.engine.dispose() }
+})
+
+test("only numbered edits target scheduled entries and preserve their due time", async () => {
+  const f = fixture()
+  try {
+    await f.submit("/queue:stop")
+    await f.submit("/queue waiting")
+    await f.submit("/queue:in 1h original")
+    await f.submit("/queue:edit updated waiting")
+    assert.equal((await f.engine.snapshot("one")).scheduled[0]?.prompt.text, "original")
+    await assert.rejects(f.submit("/queue:edit 2 /queue:carry"), /cannot be scheduled/)
+    await f.submit("/queue:edit 2 corrected")
+    const snapshot = await f.engine.snapshot("one")
+    assert.deepEqual(snapshot.items.map((item) => item.prompt.text), ["updated waiting"])
+    assert.equal(snapshot.scheduled[0]!.prompt.text, "corrected")
+    assert.equal(snapshot.scheduled[0]!.dueAt, 3_600_000)
+  } finally { await f.engine.dispose() }
+})
+
+test("queue:after starts counting after earlier work finishes and holds later entries", async () => {
+  const f = fixture()
+  try {
+    await f.submit("/queue first")
+    await f.engine.settled()
+    const input = f.input("/queue:after 30m delayed")
+    await f.engine.submit(input)
+    await f.submit("/queue last")
+    await f.submit("/queue:flush")
+    await f.engine.settled()
+    f.clock.advance(45 * 60_000)
+    assert.deepEqual(f.sent.map(({ item }) => item.prompt.text), ["first"])
+    assert.equal(f.clock.pending(), 0)
+
+    f.engine.completed("one", "stop")
+    await f.engine.observe("one", "succeeded")
+    await f.engine.settled()
+    const delayed = (await f.engine.snapshot("one")).items[0]
+    assert.deepEqual(delayed?.kind === "prompt" && delayed.after, { delay: 1_800_000, dueAt: 4_500_000 })
+    await f.engine.submit(input)
+    await f.submit("/queue:edit 1 edited")
+    f.clock.advance(1_799_999)
+    await f.engine.settled()
+    assert.equal(f.sent.length, 1)
+    f.clock.advance(1)
+    await f.engine.settled()
+    assert.deepEqual(f.sent.map(({ item }) => item.prompt.text), ["first", "edited"])
+    assert.deepEqual((await f.engine.snapshot("one")).items.map((item) => item.prompt.text), ["last"])
+  } finally { await f.engine.dispose() }
+})
+
+test("a scheduled save failure cannot swallow a queue:after wakeup", async () => {
+  const f = fixture()
+  try {
+    await f.submit("/queue:in 5ms scheduled")
+    await f.submit("/queue:after 10ms delayed")
+    await f.engine.settled()
+
+    const persist = f.host.persist
+    const saving = deferred()
+    const fail = deferred()
+    f.host.persist = async (store) => {
+      f.host.persist = persist
+      saving.resolve()
+      await fail.promise
+      throw new Error("Promotion save failed")
+    }
+    f.clock.advance(5)
+    await saving.promise
+    f.clock.advance(5)
+    fail.resolve()
+
+    await f.wait((snapshot) => snapshot.sending.length > 0)
+    await f.engine.settled()
+    assert.deepEqual(f.sent.map(({ item }) => item.prompt.text), ["delayed"])
+    assert.equal((await f.engine.snapshot("one")).scheduled.length, 1)
+  } finally { await f.engine.dispose() }
+})
+
+test("a started queue:after countdown survives restart and honors pause", async () => {
+  const f = fixture()
+  await f.submit("/queue:after 10m delayed")
+  await f.engine.settled()
+  await f.submit("/queue:stop")
+  await f.engine.dispose()
+
+  const clock = fakeClock(600_001)
+  const restored = fixture(f.disk(), clock)
+  try {
+    clock.advance(0)
+    await restored.engine.settled()
+    assert.equal(restored.sent.length, 0)
+    await restored.submit("/queue:start")
+    await restored.engine.settled()
+    assert.deepEqual(restored.sent.map(({ item }) => item.prompt.text), ["delayed"])
+  } finally { await restored.engine.dispose() }
+})
+
+test("a carry boundary moves the schedule to the destination", async () => {
+  const f = fixture()
+  try {
+    await f.submit("/queue:stop")
+    await f.submit("/queue:in 1h moved")
+    await f.submit("/queue:carry")
+    await f.submit("/queue:start"); await f.engine.settled()
+    assert.equal((await f.engine.snapshot("one")).scheduled.length, 0)
+    const destination = "new-1"
+    assert.deepEqual((await f.engine.snapshot(destination)).scheduled.map((item) => item.prompt.text), ["moved"])
+    assert.equal(f.clock.pending(), 1)
+    f.clock.advance(3_600_000); await f.engine.settled()
+    assert.deepEqual(f.sent.map(({ sessionID, item }) => [sessionID, item.prompt.text]), [[destination, "moved"]])
+  } finally { await f.engine.dispose() }
 })
 
 test("editing replaces text in place and keeps the entry's selection, files and position", async () => {
@@ -619,6 +910,7 @@ for (const command of ["stop", "abort"]) test(`${command} during carry persisten
 test("a failed carry cancellation rollback keeps the destination and its saved entries", async () => {
   const f = fixture(), entered = deferred(), held = deferred()
   await f.submit("/queue:stop"); await f.submit("/queue:carry"); await f.submit("/queue following")
+  await f.submit("/queue:in 1s scheduled")
   const persist = f.host.persist; let transferred = false, failed = false
   f.host.persist = async (store) => {
     if (store.sessions["new-1"] && !transferred) { transferred = true; entered.resolve(); await held.promise }
@@ -632,6 +924,9 @@ test("a failed carry cancellation rollback keeps the destination and its saved e
   assert.equal(f.disk().sessions["new-1"]?.items[0]?.prompt.text, "following")
   assert.equal((await f.engine.snapshot("new-1")).gate, "interrupted")
   assert.ok(f.errors.some((error) => String(error).includes("destination new-1 retained")))
+  f.clock.advance(1_000)
+  await f.engine.settled()
+  assert.deepEqual((await f.engine.snapshot("new-1")).items.map((item) => item.prompt.text), ["following", "scheduled"])
   await f.engine.dispose()
 })
 

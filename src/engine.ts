@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto"
 import { parse, type Parsed } from "./parser.js"
-import { type Command, type Entry, type Input, type Notification, type Prompt, type Selection, type Snapshot } from "./types.js"
+import { type Command, type Entry, type Input, type Notification, type Prompt, type Scheduled, type Selection, type Snapshot } from "./types.js"
 
 export type Session = { id: string; selection?: Selection; directory: string; outcome?: "succeeded" | "failed" | "interrupted" }
 export interface Host {
@@ -15,15 +15,21 @@ export interface Host {
   notify(notification: Notification): void
   log(error: unknown): void
 }
-type Saved = { items: Entry[]; stopped: boolean; receipts: Record<string, string> }
+type Saved = { items: Entry[]; scheduled?: Scheduled[]; stopped: boolean; receipts: Record<string, string> }
 export type Store = { version: 2; sessions: Record<string, Saved>; migratedV1?: Record<string, string> }
+export type Clock = { now(): number; set(callback: () => void, delay: number): unknown; clear(handle: unknown): void }
+const systemClock: Clock = {
+  now: () => Date.now(),
+  set: (callback, delay) => setTimeout(callback, delay).unref(),
+  clear: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
+}
 type Gate = Snapshot["gate"]
 type Barrier = { reached: PromiseWithResolvers<boolean>; release: PromiseWithResolvers<void> }
 type Runtime = {
   busy: boolean; gate: Gate; generation: number; flight?: Entry; flushing: Set<string>; immediate: Set<string>
   handoff?: Barrier; worker?: Promise<void>; controller?: AbortController; error?: string; deleted: boolean
   interrupting?: boolean; flushSelection?: Selection; finish?: string; executionSelection?: Selection
-  startedSequence?: number; finishSequence?: number; outcome?: string
+  startedSequence?: number; finishSequence?: number; outcome?: string; timer?: unknown
 }
 const equal = (a: Selection | undefined, b: Selection) => a?.agent === b.agent && a?.model.id === b.model.id && a?.model.providerID === b.model.providerID && a?.model.variant === b.model.variant
 const empty = (): Saved => ({ items: [], stopped: false, receipts: {} })
@@ -36,8 +42,14 @@ export class QueueEngine {
   private inputs = new Map<string, Promise<unknown>>()
   private closed = false
 
-  constructor(private host: Host, restored?: Store) {
+  constructor(private host: Host, restored?: Store, private clock: Clock = systemClock) {
     this.store = structuredClone(restored ?? { version: 2, sessions: {} })
+    for (const [id, saved] of Object.entries(this.store.sessions)) {
+      const head = saved.items[0]
+      const counting = head && head.kind !== "carry" && head.after?.dueAt !== undefined
+      if (counting) this.state(id).gate = "ready"
+      if (counting || saved.scheduled?.length) this.arm(id, 0, true)
+    }
   }
 
   private state(id: string): Runtime {
@@ -70,7 +82,8 @@ export class QueueEngine {
   async snapshot(id: string): Promise<Snapshot> {
     await this.writes
     const state = this.state(id)
-    return { sessionID: id, items: structuredClone(this.store.sessions[id]?.items ?? []), stopped: this.store.sessions[id]?.stopped ?? false,
+    return { sessionID: id, items: structuredClone(this.store.sessions[id]?.items ?? []),
+      scheduled: structuredClone(this.store.sessions[id]?.scheduled ?? []), stopped: this.store.sessions[id]?.stopped ?? false,
       busy: state.busy, gate: state.gate,
       sending: state.flight ? [state.flight.id] : [], handoff: !!state.handoff, ...(state.error ? { error: state.error } : {}) }
   }
@@ -101,7 +114,8 @@ export class QueueEngine {
     if (state.deleted) throw new Error("Session has been deleted")
     const session = await this.host.get(id)
     if (state.deleted) throw new Error("Session has been deleted")
-    if ("control" in op) {
+    const schedule = "control" in op && (op.control === "queue:in" || op.control === "queue:at" || op.control === "queue:after") ? op : undefined
+    if ("control" in op && !schedule) {
       switch (op.control) {
         case "queue:abort": await this.abort(id); break
         case "queue:stop":
@@ -115,12 +129,14 @@ export class QueueEngine {
         case "queue:clear":
           await this.transaction((draft) => {
             const saved = draft.sessions[id] ??= empty()
-            const pending = saved.items.filter((item) => item.id !== state.flight?.id)
+            const pending = [...saved.items.filter((item) => item.id !== state.flight?.id), ...(saved.scheduled ?? [])]
             const indices = op.indices ?? []
             if (indices.some((index) => index > pending.length)) throw new Error("Queue item number is out of range")
             const remove = new Set((indices.length ? indices.map((index) => pending[index - 1]!) : pending).map((item) => item.id))
             saved.items = saved.items.filter((item) => !remove.has(item.id))
+            if (saved.scheduled) saved.scheduled = saved.scheduled.filter((item) => !remove.has(item.id))
           })
+          this.arm(id)
           break
         case "queue:edit": {
           const edit = op.edit
@@ -130,14 +146,15 @@ export class QueueEngine {
         }
         case "queue:apply_model":
           await this.transaction((draft) => {
-            for (const item of draft.sessions[id]?.items ?? []) if (item.id !== state.flight?.id && item.kind !== "carry")
+            const saved = draft.sessions[id]
+            for (const item of [...(saved?.items ?? []), ...(saved?.scheduled ?? [])]) if (item.id !== state.flight?.id && item.kind !== "carry")
               item.selection.model = structuredClone(input.selection.model)
           })
           break
         case "queue:flush": {
           await this.writes
           for (const item of this.store.sessions[id]?.items ?? []) {
-            if (item.kind === "carry") break
+            if (item.kind === "carry" || item.after) break
             state.flushing.add(item.id)
           }
           state.gate = "ready"; state.error = undefined
@@ -147,37 +164,59 @@ export class QueueEngine {
       this.changed(id); this.kick(id)
       return
     }
-    const { front, delivery, ...queued } = op
-    const entry: Entry = { ...queued, id: messageID(input.requestID), selection: structuredClone(input.selection) }
-    const fingerprint = createHash("sha256").update(JSON.stringify({ entry, front, delivery })).digest("hex")
+    const parsed = schedule ? parse(schedule.prompt) : op
+    if ("control" in parsed) throw new Error("Scheduled entries cannot be queue commands")
+    const { front, delivery, ...queued } = parsed
+    const entry = { ...queued, id: messageID(input.requestID), selection: structuredClone(input.selection) }
+    if (schedule && entry.kind === "carry") throw new Error("Fresh-session boundaries cannot be scheduled")
+    // Clock-derived deadlines are excluded so retries have the same receipt.
+    const fingerprint = createHash("sha256").update(JSON.stringify(schedule
+      ? { entry, control: schedule.control, schedule: schedule.control === "queue:at" ? schedule.minute : schedule.delay }
+      : { entry, front, delivery })).digest("hex")
     const fresh = await this.transaction((draft) => {
       if (state.deleted) throw new Error("Session has been deleted")
       const saved = draft.sessions[id] ??= empty()
-      if (Object.hasOwn(saved.receipts, input.requestID)) {
-        if (saved.receipts[input.requestID] !== fingerprint) throw new Error("Queue request ID was reused with different input")
-        return false
-      }
-      Object.defineProperty(saved.receipts, input.requestID, { value: fingerprint, enumerable: true, configurable: true, writable: true })
-      const pending = new Set(saved.items.map((item) => item.id))
+      const pending = new Set([...saved.items, ...(saved.scheduled ?? [])].map((item) => item.id))
       pending.add(entry.id)
-      for (const request of Object.keys(saved.receipts).slice(0, -128)) {
-        if (!pending.has(messageID(request))) delete saved.receipts[request]
-      }
-      if (front) saved.items.unshift(entry); else saved.items.push(entry)
+      if (!this.receipt(saved, input.requestID, fingerprint, pending)) return false
+      if (schedule && entry.kind !== "carry") {
+        if (schedule.control === "queue:after") saved.items.push({ ...entry, after: { delay: schedule.delay } })
+        else {
+          const dueAt = schedule.control === "queue:at" ? this.nextTime(schedule.minute) : this.clock.now() + schedule.delay
+          const scheduled = saved.scheduled ??= []
+          scheduled.push({ ...entry, dueAt })
+        }
+      } else if (front) saved.items.unshift(entry)
+      else saved.items.push(entry)
       return true
     })
+    if (schedule && schedule.control !== "queue:after") {
+      if (fresh) { this.arm(id); this.kick(id) }
+      this.changed(id)
+      return
+    }
     if (fresh) {
       const saved = this.store.sessions[id]!
       const waiting = saved.items.some((item) => item.id !== entry.id)
-      if (entry.kind !== "shell" && delivery !== "queue") state.immediate.add(entry.id)
+      if (!schedule && entry.kind !== "shell" && delivery !== "queue") state.immediate.add(entry.id)
       if (!state.busy && !saved.stopped && !waiting && state.gate !== "interrupted") state.gate = "ready"
-      if (!state.busy && session.outcome === "interrupted" && saved.items.length > 1 && delivery !== "now") state.gate = "interrupted"
+      if (!state.busy && session.outcome === "interrupted" && saved.items.length > 1 && (schedule || delivery !== "now")) state.gate = "interrupted"
     }
     this.changed(id); this.kick(id)
   }
 
-  // Replace the text of a waiting entry in place. The caller already notified
-  // and kicked this session once the edit came back through submitInner.
+  private receipt(saved: Saved, requestID: string, fingerprint: string, pending: Set<string>): boolean {
+    if (Object.hasOwn(saved.receipts, requestID)) {
+      if (saved.receipts[requestID] !== fingerprint) throw new Error("Queue request ID was reused with different input")
+      return false
+    }
+    Object.defineProperty(saved.receipts, requestID, { value: fingerprint, enumerable: true, configurable: true, writable: true })
+    for (const request of Object.keys(saved.receipts).slice(0, -128)) {
+      if (!pending.has(messageID(request))) delete saved.receipts[request]
+    }
+    return true
+  }
+
   private async edit(id: string, target: number | "first" | "last", input: Prompt): Promise<void> {
     const parsed = parse(input)
     if ("control" in parsed) throw new Error("Queue edit cannot create a queue command")
@@ -188,8 +227,11 @@ export class QueueEngine {
       const saved = draft.sessions[id]
       if (!saved) throw new Error("Queue item number is out of range")
       const waiting = saved.items.filter((item) => item.id !== state.flight?.id)
+      const scheduled = saved.scheduled ?? []
       const index = target === "first" ? 0 : target === "last" ? waiting.length - 1 : target - 1
-      const previous = waiting[index]
+      const scheduledIndex = index - waiting.length
+      const planned = scheduled[scheduledIndex]
+      const previous = waiting[index] ?? planned
       if (!previous) throw new Error("Queue item number is out of range")
       if (previous.kind === "carry") throw new Error("Fresh-session boundaries cannot be edited")
       // Shell and compaction entries never carry attachments. Otherwise new
@@ -201,13 +243,19 @@ export class QueueEngine {
         files = replacement.prompt.files?.length
           ? replacement.prompt.files
           : previous.prompt.files?.map(({ mention: _mention, ...file }) => file)
-      const position = saved.items.findIndex((item) => item.id === previous.id)
-      saved.items[position] = {
+      const entry = {
         ...replacement,
         id: previous.id,
         selection: structuredClone(previous.selection),
         prompt: { ...replacement.prompt, ...(files?.length ? { files } : {}) },
-      } as Entry
+      }
+      if (planned) {
+        if (entry.kind === "carry") throw new Error("Fresh-session boundaries cannot be scheduled")
+        scheduled[scheduledIndex] = { ...entry, dueAt: planned.dueAt }
+      } else {
+        if (previous.after && entry.kind === "carry") throw new Error("Fresh-session boundaries cannot be scheduled")
+        saved.items[saved.items.indexOf(previous)] = { ...entry, ...(previous.after ? { after: previous.after } : {}) }
+      }
     })
   }
 
@@ -217,6 +265,7 @@ export class QueueEngine {
     state.outcome = event
     if (event === "deleted") {
       state.deleted = true; state.generation++; state.controller?.abort(); this.cancelHandoff(state)
+      this.disarm(state)
       await this.transaction((draft) => { delete draft.sessions[id] })
     } else if (event === "started") {
       state.busy = true
@@ -295,6 +344,7 @@ export class QueueEngine {
     const forced = state.immediate.has(item.id) || state.flushing.has(item.id)
     if (!forced && (saved?.stopped || state.gate !== "ready" || state.busy)) return
     if ((item.kind === "shell" || item.kind === "carry") && state.busy) return
+    if (item.kind !== "carry" && item.after?.dueAt !== undefined && item.after.dueAt > this.clock.now()) return
     // A flush steers matching selections together, then waits for success
     // before starting the next selection group.
     if (item.kind !== "carry" && state.busy && state.flushing.has(item.id) && !state.immediate.has(item.id) && state.flushSelection && !equal(state.flushSelection, item.selection)) return
@@ -345,6 +395,15 @@ export class QueueEngine {
       if (!item) return
       const generation = state.generation
       state.controller = new AbortController()
+      if (item.kind !== "carry" && item.after && item.after.dueAt === undefined) {
+        if (!await this.idle(id, state)) return
+        await this.transaction((draft) => {
+          const head = draft.sessions[id]?.items[0]
+          if (head?.id === item.id && head.kind !== "carry" && head.after) head.after.dueAt = this.clock.now() + head.after.delay
+        }, () => this.authorized(state, generation) && !state.busy && this.store.sessions[id]?.items[0]?.id === item.id)
+        this.arm(id)
+        continue
+      }
       state.flight = item; this.changed(id)
       if (item.kind === "carry") { await this.carry(id, item, generation); return }
       if (!await this.selection(id, item, generation)) return
@@ -377,13 +436,17 @@ export class QueueEngine {
         const saved = draft.sessions[id]!
         const boundary = saved.items.findIndex((value) => value.id === item.id)
         if (boundary < 0) throw new Error("Carry boundary disappeared")
-        draft.sessions[destination] = { items: saved.items.slice(boundary + 1), stopped: saved.stopped, receipts: { ...saved.receipts } }
+        draft.sessions[destination] = { items: saved.items.slice(boundary + 1), stopped: saved.stopped, receipts: { ...saved.receipts },
+          ...(saved.scheduled?.length ? { scheduled: saved.scheduled } : {}) }
         saved.items = saved.items.slice(0, boundary)
+        saved.scheduled = []
       }, () => this.authorized(state, generation))
       if (committed === false) { await this.host.remove(destination); return }
     } catch (error) {
       if (this.store.sessions[destination]) {
-        this.state(destination).gate = "interrupted"; this.changed(destination)
+        this.state(destination).gate = "interrupted"
+        this.arm(id); this.arm(destination)
+        this.changed(destination)
         throw new Error(`Carry destination ${destination} retained because cancellation rollback failed`, { cause: error })
       }
       await this.host.remove(destination); throw error
@@ -391,9 +454,96 @@ export class QueueEngine {
     const target = this.state(destination)
     target.gate = state.gate
     state.flushing.clear(); state.immediate.clear()
+    this.arm(id); this.arm(destination)
     this.changed(id); this.changed(destination)
     this.host.notify({ kind: "carry", sessionID: id, destination })
     this.kick(destination)
+  }
+
+  private disarm(state: Runtime) {
+    if (state.timer === undefined) return
+    this.clock.clear(state.timer)
+    state.timer = undefined
+  }
+
+  private arm(id: string, retryDelay = 0, restoring = false) {
+    const state = this.state(id)
+    this.disarm(state)
+    if (this.closed || state.deleted) return
+    const saved = this.store.sessions[id]
+    if (!saved) return
+    const now = this.clock.now()
+    const scheduled = (saved.scheduled ?? []).reduce((earliest, item) => Math.min(earliest, item.dueAt), Infinity)
+    const promotionAt = Math.max(scheduled, now + retryDelay)
+    let after = Infinity
+    for (const [index, item] of saved.items.entries()) {
+      const dueAt = item.kind === "carry" ? undefined : item.after?.dueAt
+      if (dueAt !== undefined && (dueAt > now || (restoring && index === 0))) after = Math.min(after, dueAt)
+    }
+    const due = Math.min(promotionAt, after)
+    if (due === Infinity) return
+    const delay = Math.min(Math.max(0, due - now), 2 ** 31 - 1)
+    const handle = this.clock.set(() => {
+      if (state.timer !== handle) return
+      state.timer = undefined
+      const wokeAt = this.clock.now()
+      if (promotionAt <= wokeAt) {
+        void this.promote(id).then(() => {
+          // A countdown can expire while promotion is saving or retrying.
+          if (after <= this.clock.now()) this.kick(id)
+        })
+      } else {
+        this.arm(id, Math.max(0, now + retryDelay - wokeAt))
+        if (after <= this.clock.now()) this.kick(id)
+      }
+    }, delay)
+    state.timer = handle
+  }
+
+  private async promote(id: string) {
+    if (this.closed) return
+    const state = this.state(id)
+    let promotion
+    try {
+      promotion = await this.transaction((draft) => {
+        const saved = draft.sessions[id]
+        if (!saved?.scheduled?.length) return false
+        const now = this.clock.now()
+        const due = saved.scheduled.filter((item) => item.dueAt <= now).sort((a, b) => a.dueAt - b.dueAt)
+        if (!due.length) return false
+        const ids = new Set(due.map((item) => item.id))
+        saved.scheduled = saved.scheduled.filter((item) => !ids.has(item.id))
+        const wasEmpty = !saved.items.length
+        for (const { dueAt: _dueAt, ...entry } of due) saved.items.push(entry)
+        return { wasEmpty }
+      }, () => !this.closed && !state.deleted)
+    } catch (error) {
+      this.host.log(error)
+      this.arm(id, 5_000)
+      return
+    }
+    if (promotion) {
+      if (promotion.wasEmpty && !state.busy && !this.store.sessions[id]?.stopped && state.gate !== "interrupted") state.gate = "ready"
+      this.changed(id); this.kick(id)
+    }
+    this.arm(id)
+  }
+
+  private nextTime(minute: number): number {
+    const now = new Date(this.clock.now())
+    const hour = Math.floor(minute / 60), minutes = minute % 60
+    const onDay = (offset: number) => new Date(now.getFullYear(), now.getMonth(), now.getDate() + offset, hour, minutes)
+    const matches = (date: Date) => date.getHours() === hour && date.getMinutes() === minutes
+    for (let day = 0; ; day++) {
+      const first = onDay(day)
+      if (!matches(first)) continue // This local time was skipped when the clocks moved forward.
+      if (first > now) return first.getTime()
+      // Date picks the earlier occurrence when clocks move back. The offset
+      // change gives the later candidate; check that its wall time still matches.
+      const shift = onDay(day + 1).getTimezoneOffset() - first.getTimezoneOffset()
+      const second = new Date(first.getTime() + shift * 60_000)
+      if (shift > 0 && second > now && second.getDate() === first.getDate() && matches(second)) return second.getTime()
+    }
   }
 
   async abort(id: string): Promise<void> {
@@ -415,7 +565,7 @@ export class QueueEngine {
 
   async dispose(): Promise<void> {
     this.closed = true
-    for (const state of this.runtime.values()) { state.generation++; state.controller?.abort(); this.cancelHandoff(state) }
+    for (const state of this.runtime.values()) { state.generation++; this.disarm(state); state.controller?.abort(); this.cancelHandoff(state) }
     await this.settled()
   }
 }

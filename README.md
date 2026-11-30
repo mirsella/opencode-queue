@@ -23,18 +23,21 @@ Enter these in OpenCode's normal input:
 | Input | Behavior |
 | --- | --- |
 | `/queue text`, `/q text` | Queue an entry with the selected agent/model/variant and attachments. |
-| `/queue`, `/queue:list` | Show waiting entries in OpenCode's built-in dialog. |
+| `/queue`, `/queue:list` | Show waiting and scheduled entries in OpenCode's built-in dialog. |
 | `/queue:front text` | Insert before waiting entries. |
 | `/queue:now text` | Steer immediately, changing settings at the next model checkpoint if needed. Shell entries wait for idle. |
+| `/queue:in 10m text` | Release the entry into the waiting queue after a delay (`500ms`, `90s`, `1h30m`, `2d`; up to 365 days). |
+| `/queue:after 30m text` | Queue an entry whose 30-minute delay starts when it reaches the front and the session is idle. |
+| `/queue:at 14:30 text`, `/queue:at 2:30PM text` | Release the entry at the next local time (no dates; a time that already passed runs tomorrow). |
 | `/queue /review arguments` | Save a slash command and expand it when released. |
 | `/queue /compact` | Compact with the saved agent/model/variant. |
 | `/queue !command` | Run a shell command after the session becomes idle. |
 | `/queue:carry`, `/queue:carry-front` | Transfer following entries into a fresh session at this boundary. |
-| `/queue:clear`, `/queue:clear 2 4` | Remove all waiting entries or selected numbered entries. |
-| `/queue:edit [first\|last\|n] text` | Replace a waiting entry's text, and optionally its attachments, in place. |
+| `/queue:clear`, `/queue:clear 2 4` | Remove all waiting and scheduled entries or selected numbered entries. |
+| `/queue:edit [first\|last\|n] text` | Replace a waiting or scheduled entry's text, and optionally its attachments, in place. |
 | `/queue:stop`, `/queue:start` | Pause or resume replay. |
 | `/queue:abort` | Cancel active work and pause replay, including a queued shell or pending model switch. |
-| `/queue:flush` | Release waiting entries through the next carry boundary. |
+| `/queue:flush` | Release waiting entries up to the next carry or `/queue:after` entry. |
 | `/queue:apply_model` | Apply the selected model and variant to unsent entries, keeping their agents, files, and order. |
 
 ## Replay
@@ -43,7 +46,11 @@ Replay releases one entry after a successful final response and an idle transiti
 
 `/queue:now` can switch the active model at the next checkpoint: a running tool finishes, then the plugin stops the old execution, switches settings, and continues in the same conversation. Flush groups matching agent/model/variant selections; each new group waits for the previous one to finish successfully.
 
-`/queue:edit` replaces the text of one waiting entry in-place, along with any attachments submitted with the edit. The last entry is edited when the target is omitted. Numbering matches `/queue:list` and `/queue:clear`. A leading number, `first`, or `last` is read as the target. Replacement text is parsed again, and mentions in the replacement are rebased onto the new text. Queue-control text and fresh-session boundaries cannot be edited. New attachments replace the entry's previous files; without new attachments, previous files stay attached when the new entry kind accepts them (prompts and slash commands), but their mention ranges are dropped as they refer to the old text. Shells and compaction entries drop inherited files, and agent and skill references from the old text are removed.
+`/queue:in` and `/queue:at` hold prompts, slash commands, shell commands, and `/compact` in a per-session schedule. `/queue:in` accepts `ms`, `s`, `m`, `h`, and `d` units, combined as in `1h30m`, up to 365 days. `/queue:at` uses the OpenCode server's local time in 24-hour (`14:30`) or 12-hour (`2:30PM`) format; a time that already passed today is scheduled for tomorrow. When due, entries join the end of the waiting queue in due-time order and follow normal replay rules, including pause. Schedules survive restarts, and overdue entries join the waiting queue on startup. `/queue:flush` does not release scheduled entries early. A carry boundary moves the schedule along with the remaining entries.
+
+`/queue:after` accepts the same durations and entry kinds as `/queue:in`. It takes a place in the waiting queue immediately, then starts its countdown when the work ahead completes. If the work ahead takes 45 minutes, `/queue:after 30m text` becomes eligible 75 minutes after you enter it. Entries behind it wait their turn, and `/queue:flush` stops at it. Once started, the countdown keeps running across pauses and restarts; replay still waits for the queue to resume.
+
+`/queue:edit` replaces the text of one waiting or scheduled entry in-place, along with any attachments submitted with the edit. `first` and `last` target waiting entries only; omitting the target edits the last waiting entry. To edit a scheduled entry, use its number from `/queue:list`. Numbering matches `/queue:clear`, with scheduled entries numbered after waiting ones. Replacement text is parsed again, and mentions in the replacement are rebased onto the new text. Queue-control text and fresh-session boundaries cannot be edited. New attachments replace the entry's previous files; without new attachments, previous files stay attached when the new entry kind accepts them (prompts and slash commands), but their mention ranges are dropped as they refer to the old text. Shells and compaction entries drop inherited files, and agent and skill references from the old text are removed.
 
 Carry boundaries create an empty session in the current directory and transfer the remaining entries, files, and paused state. The TUI follows the new session. A failed transfer leaves the source intact. Flush stops at the boundary.
 
