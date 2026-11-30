@@ -3,7 +3,7 @@ import { test } from "node:test"
 import { EventEmitter } from "node:events"
 import { randomUUID } from "node:crypto"
 import { QueueEngine, type Host, type Store, type Session } from "./engine.js"
-import { offsetPrompt, parse } from "./parser.js"
+import { formatDuration, offsetPrompt, parse } from "./parser.js"
 import type { Entry, Input, Notification, Selection, Snapshot } from "./types.js"
 
 const A: Selection = { agent: "build", model: { providerID: "test", id: "a", variant: "xhigh" } }
@@ -128,6 +128,8 @@ test("scheduling parses relative delays, local times and mention offsets", () =>
     return parsed
   }
   assert.equal(relative("/queue:in 90s go").delay, 90_000)
+  for (const [text, label] of [["30m", "30m"], ["1h30m", "1h30m"], ["90s", "1m30s"], ["500ms", "500ms"], ["2d1s", "2d1s"]])
+    assert.equal(formatDuration(relative(`/queue:in ${text} go`).delay), label)
   assert.equal(relative("/queue:in 1h30m go").delay, 5_400_000)
   assert.equal(relative("/queue:in 500ms go").delay, 500)
   assert.equal(relative("/queue:in 2d go").delay, 172_800_000)

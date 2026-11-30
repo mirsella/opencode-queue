@@ -29,6 +29,17 @@ export function offsetPrompt<T extends Prompt>(input: T, name: string): T {
 const units = { ms: 1, s: 1_000, m: 60_000, h: 3_600_000, d: 86_400_000 } as const
 const maxDelay = 365 * units.d
 
+// Inverse of duration(): 5_400_000 becomes "1h30m".
+export function formatDuration(value: number): string {
+  let rest = value
+  const parts = (["d", "h", "m", "s", "ms"] as const).flatMap((unit) => {
+    const amount = Math.floor(rest / units[unit])
+    rest -= amount * units[unit]
+    return amount ? [`${amount}${unit}`] : []
+  })
+  return parts.join("") || "0ms"
+}
+
 function duration(value: string, name: string): number {
   if (!/^(?:\d+(?:ms|s|m|h|d))+$/i.test(value)) throw new Error(`Queue ${name} expects a delay such as 10m`)
   let total = 0

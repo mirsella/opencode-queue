@@ -5,7 +5,7 @@ import { Schema } from "effect"
 import { randomUUID } from "node:crypto"
 import { join, resolve } from "node:path"
 import { QueueEngine } from "./src/engine.js"
-import { offsetPrompt, shiftPrompt } from "./src/parser.js"
+import { formatDuration, offsetPrompt, shiftPrompt } from "./src/parser.js"
 import { QueueRpc } from "./src/rpc.js"
 import { dataDirectory, loadStore, queuePath, writeJSON } from "./src/storage.js"
 import { shell } from "./src/shell.js"
@@ -165,7 +165,7 @@ export default Plugin.define({
           }
           const time = (dueAt: number) => new Date(dueAt).toLocaleString([], { dateStyle: "medium", timeStyle: "short" })
           const delay = (item: Entry) => item.kind !== "carry" && item.after
-            ? `⏱ ${item.after.dueAt === undefined ? `wait ${item.after.delay / 1_000}s at front` : time(item.after.dueAt)} · `
+            ? `⏱ ${item.after.dueAt === undefined ? `wait ${formatDuration(item.after.delay)} at front` : time(item.after.dueAt)} · `
             : ""
           const message = [status, ...(snapshot.error ? [snapshot.error] : []), ...(list ? [
             ...waiting.map((item, i) => `${i + 1}. ${delay(item)}${describe(item)}`),
