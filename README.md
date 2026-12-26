@@ -14,7 +14,28 @@ Add the package to your OpenCode configuration and restart:
 }
 ```
 
-OpenCode installs the latest package and loads its server and TUI entrypoints.
+OpenCode instantiates the latest package and loads its server and TUI entrypoints.
+
+## Sidebar
+
+The queue panel is enabled by default in the session sidebar. To disable it, use the object form in your `opencode.json`:
+
+```json
+{
+  "plugins": [
+    {
+      "package": "opencode-queue",
+      "options": {
+        "sidebar": {
+          "enabled": false
+        }
+      }
+    }
+  ]
+}
+```
+
+The panel shows a title, an overview line with the number of queued and scheduled entries and whether the queue is running, paused, or suspended, and a bulleted list of the entries. It updates as the queue changes.
 
 ## Commands
 

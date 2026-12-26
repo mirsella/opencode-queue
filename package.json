@@ -22,7 +22,7 @@
   "license": "MIT",
   "files": [
     "index.ts",
-    "tui.ts",
+    "tui.tsx",
     "src/engine.ts",
     "src/migration.ts",
     "src/parser.ts",
@@ -35,7 +35,7 @@
   ],
   "exports": {
     ".": "./index.ts",
-    "./tui": "./tui.ts",
+    "./tui": "./tui.tsx",
     "./rpc": "./src/rpc.ts"
   },
   "engines": {
@@ -57,6 +57,8 @@
   },
   "devDependencies": {
     "@opencode/plugin": "2.0.27",
+    "@opentui/core": "0.5.17",
+    "@opentui/solid": "0.5.17",
     "@types/node": "^24.0.0",
     "effect": "4.0.1",
     "solid-js": "^1.9.17",
@@ -65,7 +67,10 @@
   },
   "peerDependencies": {
     "@opencode/plugin": ">=2.0.27 <3",
-    "effect": "^4.0.0"
+    "@opentui/core": ">=0.5.17",
+    "@opentui/solid": ">=0.5.17",
+    "effect": "^4.0.0",
+    "solid-js": ">=1.9.0"
   },
   "packageManager": "pnpm@10.32.1"
 }
