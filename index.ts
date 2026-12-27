@@ -9,6 +9,7 @@ import { formatDuration, offsetPrompt, shiftPrompt } from "./src/parser.js"
 import { QueueRpc } from "./src/rpc.js"
 import { dataDirectory, loadStore, queuePath, writeJSON } from "./src/storage.js"
 import { shell } from "./src/shell.js"
+import { summarize } from "./src/summary.js"
 import { commands, type Command, type Entry, type Notification } from "./src/types.js"
 
 export { QueueRpc } from "./src/rpc.js"
@@ -133,7 +134,7 @@ export default Plugin.define({
     }
     try {
       const registration = await ctx.rpc.register(QueueRpc, {
-        snapshot: ({ sessionID }) => engine.snapshot(sessionID),
+        snapshot: async ({ sessionID }) => ({ ...await engine.snapshot(sessionID), sidebar: ctx.options.sidebar?.enabled !== false }),
         async submit(input, context) {
           try { return (await engine.submit(input)).snapshot }
           catch (error) { return context.error("queue.invalid", error instanceof Error ? error.message : String(error), {}) }
@@ -155,22 +156,15 @@ export default Plugin.define({
           if (!session.agent || !session.model) throw new Error("Select an agent and model before using queue commands")
           const { snapshot, list } = await engine.submit({ sessionID, requestID: randomUUID(),
             selection: { agent: session.agent, model: encodeModel(session.model) }, prompt: encodePrompt(offsetPrompt(prompt, name)) }, name)
-          const waiting = snapshot.items.filter((item) => !snapshot.sending.includes(item.id))
-          const scheduled = snapshot.scheduled
-          const status = `${waiting.length} waiting${scheduled.length ? ` · ${scheduled.length} scheduled` : ""} · ${snapshot.stopped ? "paused" : snapshot.gate === "interrupted" ? "suspended" : "running"}`
-          const describe = (item: Entry) => {
-            const selection = item.selection
+          const { status, entries } = summarize(snapshot)
+          const describe = ({ text, selection, delay, dueAt }: (typeof entries)[number]) => {
+            const timing = dueAt !== undefined ? `⏱ ${new Date(dueAt).toLocaleString([], { dateStyle: "medium", timeStyle: "short" })} · `
+              : delay !== undefined ? `⏱ wait ${formatDuration(delay)} at front · ` : ""
             const model = selection ? `${selection.agent} · ${selection.model.providerID}/${selection.model.id}${selection.model.variant ? ` (${selection.model.variant})` : ""}` : "source session selection"
-            return `${item.kind === "carry" ? "Fresh session" : item.prompt.text || "[attachments]"} · ${model}`
+            return `${timing}${text} · ${model}`
           }
-          const time = (dueAt: number) => new Date(dueAt).toLocaleString([], { dateStyle: "medium", timeStyle: "short" })
-          const delay = (item: Entry) => item.kind !== "carry" && item.after
-            ? `⏱ ${item.after.dueAt === undefined ? `wait ${formatDuration(item.after.delay)} at front` : time(item.after.dueAt)} · `
-            : ""
-          const message = [status, ...(snapshot.error ? [snapshot.error] : []), ...(list ? [
-            ...waiting.map((item, i) => `${i + 1}. ${delay(item)}${describe(item)}`),
-            ...scheduled.map((item, i) => `${waiting.length + i + 1}. ⏱ ${time(item.dueAt)} · ${describe(item)}`),
-          ] : [])].join("\n")
+          const message = [status, ...(snapshot.error ? [snapshot.error] : []),
+            ...(list ? entries.map((entry, i) => `${i + 1}. ${describe(entry)}`) : [])].join("\n")
           await registration.events.emit("report", { sessionID, message, list })
         } })
       })

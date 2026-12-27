@@ -120,7 +120,7 @@ before(async () => {
   await new Promise<void>((resolve) => mock.listen(0, "127.0.0.1", resolve))
   mockPort = (mock.address() as { port: number }).port
   const plugin = join(root, "plugin"); await mkdir(plugin)
-  for (const file of ["package.json", "index.ts", "tui.ts"]) await copyFile(resolve(file), join(plugin, file))
+  for (const file of ["package.json", "index.ts", "tui.tsx"]) await copyFile(resolve(file), join(plugin, file))
   await cp(resolve("src"), join(plugin, "src"), { recursive: true })
   await symlink(resolve("node_modules"), join(plugin, "node_modules"), "dir")
   const helper = join(root, "helper"); await mkdir(helper)
@@ -417,11 +417,10 @@ test("queue edits keep inherited files, can become shells, and report invalid ta
   assert.ok(JSON.stringify(await client.session.context({ sessionID: id })).includes("queue-edit-shell"))
 })
 
-test("native TUI slash commands queue privately and list entries in the native dialog", { timeout: 40_000 }, async () => {
-  const id = await create(), launch = join(root, "tui-launch.sh")
-  await client.session.switchModel({ sessionID: id, model: { providerID: "queue-test", id: "a" } })
+async function launchTui(id: string, cols: number) {
+  const launch = join(root, `tui-${id}.sh`)
   const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'"
-  await writeFile(launch, `#!/bin/sh\nstty rows 40 cols 120\nexec opencode2 --server ${quote(baseUrl)} --session ${quote(id)} ${quote(directory)}\n`)
+  await writeFile(launch, `#!/bin/sh\nstty rows 40 cols ${cols}\nexec opencode2 --server ${quote(baseUrl)} --session ${quote(id)} ${quote(directory)}\n`)
   let output = ""
   const ui = spawn("script", ["--quiet", "--flush", "--return", "--command", `sh ${quote(launch)}`, "/dev/null"], {
     cwd: directory, detached: true, env: { ...process.env, TERM: "xterm-256color", OPENCODE_PASSWORD: "integration-test-password",
@@ -436,6 +435,19 @@ test("native TUI slash commands queue privately and list entries in the native d
   }
   ui.stdout!.on("data", append); ui.stderr!.on("data", append)
   const plain = () => output.replace(/\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))/g, "")
+  const close = async () => {
+    const kill = (signal: NodeJS.Signals) => { try { process.kill(-ui.pid!, signal) } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error } }
+    const timer = setTimeout(() => kill("SIGKILL"), 5_000)
+    kill("SIGTERM")
+    try { await closed } finally { clearTimeout(timer) }
+  }
+  return { ui, plain, close }
+}
+
+test("native TUI slash commands queue privately and list entries in the native dialog", { timeout: 40_000 }, async () => {
+  const id = await create()
+  await client.session.switchModel({ sessionID: id, model: { providerID: "queue-test", id: "a" } })
+  const { ui, plain, close } = await launchTui(id, 120)
   async function snapshot(predicate: (snapshot: Awaited<ReturnType<typeof queue.snapshot>>) => boolean) {
     await new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => { off(); reject(new Error(`TUI submit did not reach expected state\n${plain().slice(-6000)}`)) }, 10_000)
@@ -468,10 +480,26 @@ test("native TUI slash commands queue privately and list entries in the native d
     await wait(() => plain().includes("1. [queue-test:tui]") ? true : undefined, "native queue listing")
     assert.ok(!plain().includes("Ctrl+Q opens queue input"))
   } catch (error) { throw new Error(`${error instanceof Error ? error.message : JSON.stringify(error)}\n${log.slice(-2000)}\n${plain().slice(-2000)}`, { cause: error }) }
-  finally {
-    const kill = (signal: NodeJS.Signals) => { try { process.kill(-ui.pid!, signal) } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error } }
-    const timer = setTimeout(() => kill("SIGKILL"), 5_000)
-    kill("SIGTERM")
-    try { await closed } finally { clearTimeout(timer) }
-  }
+  finally { await close() }
+})
+
+test("the sidebar panel numbers entries, shows their timing and respects the plugin option", { timeout: 40_000 }, async () => {
+  const id = await create()
+  await submit(id, "/queue:stop")
+  await submit(id, "/queue first entry")
+  await submit(id, "/queue:after 30m delayed entry")
+  await submit(id, "/queue:in 48h scheduled entry")
+  const { plain, close } = await launchTui(id, 160)
+  try {
+    for (const text of ["2 waiting · 1 scheduled · paused", "1. first entry", "2. ⏱ wait 30m delayed entry"])
+      await wait(() => plain().includes(text) ? true : undefined, `sidebar text ${text}`)
+    await wait(() => /3\. ⏱ \w+ \d+, [\d:]+\s[AP]M .*entry/.test(plain()) ? true : undefined, "sidebar due time")
+  } catch (error) { throw new Error(`${error instanceof Error ? error.message : JSON.stringify(error)}\n${plain().slice(-2000)}`, { cause: error }) }
+  finally { await close() }
+
+  assert.equal((await queue.snapshot({ sessionID: id })).sidebar, true)
+  const disabled = join(root, "sidebar-disabled"); await mkdir(disabled)
+  await writeFile(join(disabled, "opencode.json"), JSON.stringify({ plugins: [{ package: join(root, "plugin"), options: { sidebar: { enabled: false } } }, join(root, "helper")] }))
+  await waitForPlugins(disabled)
+  assert.equal((await client.rpc(QueueRpc).snapshot({ sessionID: id }, { location: { directory: disabled } })).sidebar, false)
 })

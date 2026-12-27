@@ -10,13 +10,15 @@
     "types": [
       "node"
     ],
+    "jsx": "preserve",
+    "jsxImportSource": "@opentui/solid",
     "strict": true,
     "skipLibCheck": true,
     "noEmit": true
   },
   "include": [
     "index.ts",
-    "tui.ts",
+    "tui.tsx",
     "src/**/*.ts",
     "test/**/*.ts"
   ]

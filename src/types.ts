@@ -40,8 +40,8 @@ export const commands = {
 export type Command = keyof typeof commands
 export type Input = { sessionID: string; requestID: string; prompt: Prompt; selection: Selection }
 export type Snapshot = {
-  sessionID: string; items: Entry[]; scheduled: Scheduled[]; stopped: boolean; busy: boolean
+  sessionID: string; items: readonly Entry[]; scheduled: readonly Scheduled[]; stopped: boolean; busy: boolean
   gate: "waiting" | "ready" | "interrupted"
-  sending: string[]; handoff: boolean; error?: string
+  sending: readonly string[]; handoff: boolean; error?: string
 }
 export type Notification = { kind: "changed"; sessionID: string } | { kind: "carry"; sessionID: string; destination: string }

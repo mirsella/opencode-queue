@@ -16,6 +16,20 @@ Add the package to your OpenCode configuration and restart:
 
 OpenCode installs the latest package and loads its server and TUI entrypoints.
 
+## Sidebar
+
+While a session has queued entries, or its queue is paused or failed, the session sidebar shows a Queue panel with the queue's status and entries. Entries have the same numbers as in `/queue:list`, so you can pass them to `/queue:edit` and `/queue:clear`. `⏱` marks a delay or due time, and `▸` marks the entry being sent, such as a running shell command. Click the title to collapse a list of more than two entries.
+
+To disable the panel, set `sidebar.enabled` in the plugin options:
+
+```json
+{
+  "plugins": [
+    { "package": "opencode-queue", "options": { "sidebar": { "enabled": false } } }
+  ]
+}
+```
+
 ## Commands
 
 Enter these in OpenCode's normal input:
