@@ -2,4 +2,18 @@ onlyBuiltDependencies:
   - esbuild
   - '@opencode/cli'
 overrides:
-  solid-js: ^1.9.17
+  solid-js: ^1.9.18
+  # npm's installer, pulled in by @opencode/plugin but never loaded here. pacote has no release that works with a patched tar.
+  '@opencode/util>@npmcli/arborist': '-'
+  '@opencode/util>@npmcli/config': '-'
+  '@opencode/util>pacote': '-'
+  # Only used by @opentui/solid's Bun build plugin, never loaded here. It needs glob 9, which breaks with a patched minimatch.
+  '@opentui/solid>babel-plugin-module-resolver': '-'
+  # Patched versions of packages that @opencode/plugin and @opentui/solid hold back.
+  cross-spawn@7: ^7.1.1
+  glob@>=10 <14.0.6: ^14.0.6
+  minimatch@>=7 <11.0.8: ^11.0.8
+  parse5@7: ^8.1.1
+  semver@6: ^6.3.2
+  undici@8: ^8.12.2
+  ws@8: ^8.23.0
