@@ -128,7 +128,7 @@ before(async () => {
   await writeFile(join(helper, "package.json"), JSON.stringify({ name: "queue-port-tests", type: "module", exports: { ".": "./index.ts" } }))
   await symlink(resolve("node_modules"), join(helper, "node_modules"), "dir")
   await writeFile(join(directory, "opencode.json"), JSON.stringify({
-    plugins: [{ package: plugin }, helper], model: "queue-test/a#xhigh",
+    plugins: [plugin, helper], model: "queue-test/a#xhigh",
     providers: { "queue-test": { package: "@ai-sdk/openai-compatible", settings: { baseURL: `http://127.0.0.1:${mockPort}/v1`, apiKey: "integration-test" },
       models: Object.fromEntries(["a", "b"].map((id) => [id, { name: `Queue test ${id}`, capabilities: { tools: true }, limit: { context: 128_000, output: 2_048 }, variants: ["xhigh", "high"].map((variant) => ({ id: variant, headers: { "x-queue-variant": variant } })) }])) } },
     commands: { "test-review": { template: "[queue-test:review] $ARGUMENTS" } },
@@ -417,11 +417,10 @@ test("queue edits keep inherited files, can become shells, and report invalid ta
   assert.ok(JSON.stringify(await client.session.context({ sessionID: id })).includes("queue-edit-shell"))
 })
 
-test("native TUI slash commands queue privately and list entries in the native dialog", { timeout: 40_000 }, async () => {
-  const id = await create(), launch = join(root, "tui-launch.sh")
-  await client.session.switchModel({ sessionID: id, model: { providerID: "queue-test", id: "a" } })
+async function launchTui(id: string, cols: number) {
+  const launch = join(root, `tui-${id}.sh`)
   const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'"
-  await writeFile(launch, `#!/bin/sh\nstty rows 40 cols 160\nexec opencode2 --server ${quote(baseUrl)} --session ${quote(id)} ${quote(directory)}\n`)
+  await writeFile(launch, `#!/bin/sh\nstty rows 40 cols ${cols}\nexec opencode2 --server ${quote(baseUrl)} --session ${quote(id)} ${quote(directory)}\n`)
   let output = ""
   const ui = spawn("script", ["--quiet", "--flush", "--return", "--command", `sh ${quote(launch)}`, "/dev/null"], {
     cwd: directory, detached: true, env: { ...process.env, TERM: "xterm-256color", OPENCODE_PASSWORD: "integration-test-password",
@@ -436,6 +435,19 @@ test("native TUI slash commands queue privately and list entries in the native d
   }
   ui.stdout!.on("data", append); ui.stderr!.on("data", append)
   const plain = () => output.replace(/\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))/g, "")
+  const close = async () => {
+    const kill = (signal: NodeJS.Signals) => { try { process.kill(-ui.pid!, signal) } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error } }
+    const timer = setTimeout(() => kill("SIGKILL"), 5_000)
+    kill("SIGTERM")
+    try { await closed } finally { clearTimeout(timer) }
+  }
+  return { ui, plain, close }
+}
+
+test("native TUI slash commands queue privately and list entries in the native dialog", { timeout: 40_000 }, async () => {
+  const id = await create()
+  await client.session.switchModel({ sessionID: id, model: { providerID: "queue-test", id: "a" } })
+  const { ui, plain, close } = await launchTui(id, 120)
   async function snapshot(predicate: (snapshot: Awaited<ReturnType<typeof queue.snapshot>>) => boolean) {
     await new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => { off(); reject(new Error(`TUI submit did not reach expected state\n${plain().slice(-6000)}`)) }, 10_000)
@@ -465,49 +477,29 @@ test("native TUI slash commands queue privately and list entries in the native d
     ui.stdin!.write("/queue:list ")
     await wait(() => plain().includes("/queue:list") ? true : undefined, "native list command input")
     ui.stdin!.write("\r")
-    await wait(() => plain().includes("[queue-test:tui] · build · queue-test/a") ? true : undefined, "native queue listing")
+    await wait(() => plain().includes("1. [queue-test:tui]") ? true : undefined, "native queue listing")
     assert.ok(!plain().includes("Ctrl+Q opens queue input"))
   } catch (error) { throw new Error(`${error instanceof Error ? error.message : JSON.stringify(error)}\n${log.slice(-2000)}\n${plain().slice(-2000)}`, { cause: error }) }
-  finally {
-    const kill = (signal: NodeJS.Signals) => { try { process.kill(-ui.pid!, signal) } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error } }
-    const timer = setTimeout(() => kill("SIGKILL"), 5_000)
-    kill("SIGTERM")
-    try { await closed } finally { clearTimeout(timer) }
-  }
+  finally { await close() }
 })
 
-test("configured queue sidebar shows the overview and queued messages", { timeout: 40_000 }, async () => {
-  const id = await create(), launch = join(root, "tui-sidebar-launch.sh")
-  await client.session.switchModel({ sessionID: id, model: { providerID: "queue-test", id: "a" } })
+test("the sidebar panel numbers entries, shows their timing and respects the plugin option", { timeout: 40_000 }, async () => {
+  const id = await create()
   await submit(id, "/queue:stop")
-  await submit(id, "/queue [queue-test:sidebar-waiting]")
-  await submit(id, "/queue:in 1h [queue-test:sched]")
-  assert.equal((await queue.snapshot({ sessionID: id })).items[0]?.prompt.text, "[queue-test:sidebar-waiting]")
-  const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'"
-  await writeFile(launch, `#!/bin/sh\nstty rows 40 cols 160\nexec opencode2 --server ${quote(baseUrl)} --session ${quote(id)} ${quote(directory)}\n`)
-  let output = ""
-  const ui = spawn("script", ["--quiet", "--flush", "--return", "--command", `sh ${quote(launch)}`, "/dev/null"], {
-    cwd: directory, detached: true, env: { ...process.env, TERM: "xterm-256color", OPENCODE_PASSWORD: "integration-test-password",
-      XDG_CONFIG_HOME: join(root, "config"), XDG_DATA_HOME: join(root, "data"), XDG_CACHE_HOME: join(root, "cache") },
-    stdio: ["pipe", "pipe", "pipe"],
-  })
-  const closed = once(ui, "close")
-  const append = (chunk: Buffer) => {
-    const text = chunk.toString()
-    if (text.includes("\x1b[6n")) ui.stdin!.write("\x1b[1;1R")
-    output = (output + text).slice(-200_000); changed.emit("change")
-  }
-  ui.stdout!.on("data", append); ui.stderr!.on("data", append)
-  const plain = () => output.replace(/\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))/g, "")
+  await submit(id, "/queue first entry")
+  await submit(id, "/queue:after 30m delayed entry")
+  await submit(id, "/queue:in 48h scheduled entry")
+  const { plain, close } = await launchTui(id, 160)
   try {
-    await wait(() => plain().includes("Queue") && plain().includes("1 queued · 1 scheduled · paused") ? true : undefined, "queue sidebar overview")
-    await wait(() => plain().includes("• [queue-test:sidebar-waiting]") ? true : undefined, "queue sidebar waiting entry")
-    await wait(() => plain().includes("• [queue-test:sched]") ? true : undefined, "queue sidebar scheduled entry")
-  } catch (error) { throw new Error(`${error instanceof Error ? error.message : JSON.stringify(error)}\n${log.slice(-2000)}\n${plain().slice(-2000)}`, { cause: error }) }
-  finally {
-    const kill = (signal: NodeJS.Signals) => { try { process.kill(-ui.pid!, signal) } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error } }
-    const timer = setTimeout(() => kill("SIGKILL"), 5_000)
-    kill("SIGTERM")
-    try { await closed } finally { clearTimeout(timer) }
-  }
+    for (const text of ["2 waiting · 1 scheduled · paused", "1. first entry", "2. ⏱ wait 30m delayed entry"])
+      await wait(() => plain().includes(text) ? true : undefined, `sidebar text ${text}`)
+    await wait(() => /3\. ⏱ \w+ \d+, [\d:]+\s[AP]M .*entry/.test(plain()) ? true : undefined, "sidebar due time")
+  } catch (error) { throw new Error(`${error instanceof Error ? error.message : JSON.stringify(error)}\n${plain().slice(-2000)}`, { cause: error }) }
+  finally { await close() }
+
+  assert.equal((await queue.snapshot({ sessionID: id })).sidebar, true)
+  const disabled = join(root, "sidebar-disabled"); await mkdir(disabled)
+  await writeFile(join(disabled, "opencode.json"), JSON.stringify({ plugins: [{ package: join(root, "plugin"), options: { sidebar: { enabled: false } } }, join(root, "helper")] }))
+  await waitForPlugins(disabled)
+  assert.equal((await client.rpc(QueueRpc).snapshot({ sessionID: id }, { location: { directory: disabled } })).sidebar, false)
 })

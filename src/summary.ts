@@ -1,0 +1,20 @@
+import type { Entry, Scheduled, Snapshot } from "./types.js"
+
+const text = (entry: Entry | Scheduled) => entry.kind === "carry" ? "Fresh session" : entry.prompt.text || "[attachments]"
+
+// Shared by /queue:list and the sidebar. `entries` is in the order that
+// /queue:edit and /queue:clear number them. An entry being sent stays in
+// `items` until it finishes but can no longer be edited, so it has no number.
+export function summarize(snapshot: Snapshot) {
+  const waiting = snapshot.items.filter((item) => !snapshot.sending.includes(item.id))
+  const scheduled = snapshot.scheduled.length ? ` · ${snapshot.scheduled.length} scheduled` : ""
+  const state = snapshot.stopped ? "paused" : snapshot.gate === "interrupted" ? "suspended" : "running"
+  return {
+    status: `${waiting.length} waiting${scheduled} · ${state}`,
+    sending: snapshot.items.filter((item) => snapshot.sending.includes(item.id)).map(text),
+    entries: [
+      ...waiting.map((item) => ({ text: text(item), selection: item.selection, ...(item.kind === "carry" ? {} : item.after) })),
+      ...snapshot.scheduled.map((item) => ({ text: text(item), selection: item.selection, delay: undefined, dueAt: item.dueAt })),
+    ],
+  }
+}

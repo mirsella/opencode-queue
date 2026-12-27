@@ -1,159 +1,90 @@
 import { Plugin } from "@opencode/plugin/tui"
 import type { Context } from "@opencode/plugin/tui/context"
 import type { RpcClient } from "@opencode/client"
-import { dirname, isAbsolute, resolve } from "node:path"
-import { fileURLToPath } from "node:url"
 import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js"
+import { formatDuration } from "./src/parser.js"
 import { QueueRpc } from "./src/rpc.js"
-import type { Entry, Scheduled, Snapshot } from "./src/types.js"
+import { summarize } from "./src/summary.js"
+import type { Snapshot } from "./src/types.js"
 
-type QueueClient = RpcClient<typeof QueueRpc>
-
-function entryText(entry: Entry | Scheduled) {
-  if (entry.kind === "carry") return "Fresh session"
-  return entry.prompt.text.replace(/\s+/g, " ").trim() || "[attachments]"
+function timing(delay?: number, dueAt?: number) {
+  if (dueAt === undefined) return delay === undefined ? "" : `⏱ wait ${formatDuration(delay)} `
+  const due = new Date(dueAt)
+  const date = due.toDateString() === new Date().toDateString() ? {} : { month: "short", day: "numeric" } as const
+  return `⏱ ${due.toLocaleString([], { ...date, hour: "numeric", minute: "2-digit" })} `
 }
 
-function status(snapshot: Snapshot) {
-  return snapshot.stopped ? "paused" : snapshot.gate === "interrupted" ? "suspended" : "running"
-}
-
-const packageName = "opencode-queue"
-const pluginDirectory = resolve(dirname(fileURLToPath(import.meta.url)))
-
-function enabledSidebar(value: unknown) {
-  if (value === false) return false
-  return !(value !== null && typeof value === "object" && !Array.isArray(value) && (value as { enabled?: unknown }).enabled === false)
-}
-
-function sidebarOption(options: Readonly<Record<string, any>>) {
-  return Object.hasOwn(options, "sidebar") ? enabledSidebar(options.sidebar) : undefined
-}
-
-function ownsPlugin(target: string, configPath: string | undefined) {
-  if (target === packageName || target.startsWith(`${packageName}@`)) return true
-  if (target.startsWith("file://")) {
-    try {
-      return resolve(fileURLToPath(target)) === pluginDirectory
-    } catch {
-      return false
-    }
-  }
-  if (isAbsolute(target)) return resolve(target) === pluginDirectory
-  return target.startsWith(".") && configPath !== undefined && resolve(dirname(configPath), target) === pluginDirectory
-}
-
-// OpenCode does not forward opencode.json plugin options to the TUI in every
-// release, while cli.json options are already available on `ctx.options`.
-// The sidebar is enabled unless explicitly disabled.
-async function sidebarEnabled(context: Context) {
-  const direct = sidebarOption(context.options)
-  if (direct !== undefined) return direct
-  let configured: boolean | undefined
-  try {
-    const entries = await context.client.config.get({ location: context.location ?? context.data.location.default() })
-    for (const entry of entries) {
-      if (entry.type !== "document") continue
-      for (const item of entry.info.plugins ?? []) {
-        if (typeof item === "string" || !ownsPlugin(item.package, entry.path)) continue
-        if (item.options !== undefined && Object.hasOwn(item.options, "sidebar")) configured = enabledSidebar(item.options.sidebar)
-        else configured ??= true
-      }
-    }
-  } catch {
-    // Default to enabled when configuration is unavailable.
-  }
-  return configured ?? true
-}
-
-function QueueSidebar(props: { context: Context; rpc: QueueClient; sessionID: string }) {
+function QueueSidebar(props: { context: Context; rpc: RpcClient<typeof QueueRpc>; sessionID: string }) {
+  const theme = props.context.theme
+  const [view, updateView] = props.context.storage.store("view", { initial: { open: true } })
   const [snapshot, setSnapshot] = createSignal<Snapshot>()
   let attempt = 0
 
-  const location = (sessionID: string) =>
-    props.context.data.session.get(sessionID)?.location ?? props.context.location ?? props.context.data.location.default()
-
-  const refresh = async (sessionID: string) => {
-    const current = ++attempt
+  const refresh = async () => {
+    const current = ++attempt, sessionID = props.sessionID
+    const location = props.context.data.session.get(sessionID)?.location ?? props.context.location ?? props.context.data.location.default()
     try {
-      const next = await props.rpc.snapshot({ sessionID }, { location: location(sessionID) })
-      if (current === attempt && props.sessionID === sessionID) setSnapshot(next as Snapshot)
-    } catch {
-      // The queue server plugin may not be active at this location yet.
-    }
+      const next = await props.rpc.snapshot({ sessionID }, { location })
+      if (current === attempt) setSnapshot(next.sidebar ? next as Snapshot : undefined)
+    } catch (error) { console.error("[opencode-queue] Sidebar refresh failed", error) }
   }
 
-  createEffect(() => {
-    const sessionID = props.sessionID
-    setSnapshot(undefined)
-    void refresh(sessionID)
-  })
-
+  // Reads the session ID and location, so a moved session refreshes too.
+  createEffect(() => { void refresh() })
   const offChanged = props.rpc.events.on("changed", ({ data }) => {
-    if (data.sessionID === props.sessionID) void refresh(data.sessionID)
+    if (data.sessionID === props.sessionID) void refresh()
   })
-  onCleanup(() => {
-    attempt++
-    offChanged()
-  })
+  onCleanup(() => { attempt++; offChanged() })
 
-  const waiting = createMemo(() => {
+  const panel = createMemo(() => {
     const current = snapshot()
-    return current ? current.items.filter((item) => !current.sending.includes(item.id)) : []
-  })
-  const rows = createMemo(() => {
-    const current = snapshot()
-    if (!current) return []
-    return [...waiting(), ...current.scheduled].map(entryText)
-  })
-  const overview = createMemo(() => {
-    const current = snapshot()
-    if (!current) return ""
-    return `${waiting().length} queued · ${current.scheduled.length} scheduled · ${status(current)}`
-  })
-  const visible = createMemo(() => {
-    const current = snapshot()
-    return !!current && (current.items.length > 0 || current.scheduled.length > 0 || current.stopped || current.error !== undefined)
+    if (current?.sessionID !== props.sessionID) return
+    if (!(current.items.length || current.scheduled.length || current.stopped || current.error)) return
+    const { status, sending, entries } = summarize(current)
+    return { status, error: current.error, rows: [
+      ...sending.map((text) => ({ label: "▸ ", text })),
+      ...entries.map(({ text, delay, dueAt }, i) => ({ label: `${i + 1}. ${timing(delay, dueAt)}`, text })),
+    ] }
   })
 
   return (
-    <Show when={visible()}>
-      <box flexDirection="column" gap={1}>
-        <box flexDirection="column">
-          <text fg={props.context.theme.text.base}>
-            <b>Queue</b>
-          </text>
-          <text fg={props.context.theme.text.muted} wrapMode="none" truncate>
-            {overview()}
-          </text>
-        </box>
-        <Show when={snapshot()?.error}>
-          {(error) => (
-            <text fg={props.context.theme.text.feedback.error.base} wrapMode="none" truncate>
-              {error()}
-            </text>
-          )}
-        </Show>
-        <For each={rows()}>
-          {(text) => (
-            <box flexDirection="row" gap={1} minWidth={0}>
-              <text fg={props.context.theme.text.muted} flexShrink={0}>
-                •
-              </text>
-              <text fg={props.context.theme.text.base} flexGrow={1} flexShrink={1} minWidth={0} wrapMode="none" truncate>
-                {text}
-              </text>
+    <Show when={panel()}>
+      {(current) => {
+        const collapsible = () => current().rows.length > 2
+        return (
+          <box>
+            <box flexDirection="row" gap={1} onMouseDown={() => {
+              if (!collapsible()) return
+              void updateView((draft) => { draft.open = !draft.open })
+                .catch((error) => console.error("[opencode-queue] Failed to persist sidebar state", error))
+            }}>
+              <Show when={collapsible()}><text fg={theme.text.base}>{view.open ? "▼" : "▶"}</text></Show>
+              <text fg={theme.text.base}><b>Queue</b></text>
             </box>
-          )}
-        </For>
-      </box>
+            <text fg={theme.text.muted} wrapMode="none" truncate>{current().status}</text>
+            <Show when={current().error}>
+              <text fg={theme.text.feedback.error.base} wrapMode="word">{current().error}</text>
+            </Show>
+            <Show when={!collapsible() || view.open}>
+              <For each={current().rows}>
+                {(row) => (
+                  <box flexDirection="row">
+                    <text fg={theme.text.muted} wrapMode="none" flexShrink={0}>{row.label}</text>
+                    <text fg={theme.text.base} wrapMode="none" truncate flexGrow={1} flexShrink={1} minWidth={0}>{row.text.replace(/\s+/g, " ")}</text>
+                  </box>
+                )}
+              </For>
+            </Show>
+          </box>
+        )
+      }}
     </Show>
   )
 }
 
 export default Plugin.define({
   id: "opencode-queue",
-  async setup(ctx) {
+  setup(ctx) {
     const rpc = ctx.client.rpc(QueueRpc)
     const current = () => { const route = ctx.ui.router.current(); return route.type === "session" ? route.sessionID : undefined }
     const failed = (error: unknown) => ctx.ui.toast.show({ title: "Queue", message: error instanceof Error ? error.message : String(error), variant: "error" })
@@ -171,12 +102,12 @@ export default Plugin.define({
         ctx.ui.router.navigate({ type: "session", sessionID: data.destination })
       } catch (error) { failed(error) }
     })
-    const offSidebar = await sidebarEnabled(ctx)
-      ? ctx.ui.slot({
-          append: "sidebar.content",
-          render: ({ sessionID }) => <QueueSidebar context={ctx} rpc={rpc} sessionID={sessionID} />,
-        })
-      : undefined
+    // opencode.json options only reach the server plugin, which reports them in
+    // each snapshot. These are the options from cli.json.
+    const offSidebar = ctx.options.sidebar?.enabled === false ? undefined : ctx.ui.slot({
+      append: "sidebar.content",
+      render: (input) => <QueueSidebar context={ctx} rpc={rpc} sessionID={input.sessionID} />,
+    })
     return () => { offReport(); offCarry(); offSidebar?.() }
   },
 })

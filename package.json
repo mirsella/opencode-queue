@@ -29,6 +29,7 @@
     "src/rpc.ts",
     "src/shell.ts",
     "src/storage.ts",
+    "src/summary.ts",
     "src/types.ts",
     "README.md",
     "LICENSE"
