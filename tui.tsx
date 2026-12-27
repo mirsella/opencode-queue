@@ -31,14 +31,15 @@ function QueueSidebar(props: { context: Context; rpc: RpcClient<typeof QueueRpc>
 
   // Reads the session ID and location, so a moved session refreshes too.
   createEffect(() => { void refresh() })
-  const offChanged = props.rpc.events.on("changed", ({ data }) => {
-    if (data.sessionID === props.sessionID) void refresh()
-  })
-  onCleanup(() => { attempt++; offChanged() })
+  const { on } = props.context.data
+  onCleanup(on("rpc.opencode-queue.changed", ({ data }) => { if (data.sessionID === props.sessionID) void refresh() }))
+  // The server plugin may still be loading when the panel mounts or the server restarts.
+  onCleanup(on("plugin.updated", () => void refresh()))
+  onCleanup(on("server.connected", () => void refresh()))
 
   const panel = createMemo(() => {
     const current = snapshot()
-    if (current?.sessionID !== props.sessionID) return
+    if (!current) return
     if (!(current.items.length || current.scheduled.length || current.stopped || current.error)) return
     const { status, sending, entries } = summarize(current)
     return { status, error: current.error, rows: [
@@ -88,12 +89,13 @@ export default Plugin.define({
     const rpc = ctx.client.rpc(QueueRpc)
     const current = () => { const route = ctx.ui.router.current(); return route.type === "session" ? route.sessionID : undefined }
     const failed = (error: unknown) => ctx.ui.toast.show({ title: "Queue", message: error instanceof Error ? error.message : String(error), variant: "error" })
-    const offReport = rpc.events.on("report", ({ data }) => {
+    // rpc.events.on stops for good when the server connection drops; ctx.data.on doesn't.
+    const offReport = ctx.data.on("rpc.opencode-queue.report", ({ data }) => {
       if (current() !== data.sessionID) return
       if (data.list) void ctx.ui.dialog.alert({ title: "Queue", message: data.message }).catch(failed)
       else ctx.ui.toast.show({ title: "Queue", message: data.message, variant: "info" })
     })
-    const offCarry = rpc.events.on("carry", async ({ data }) => {
+    const offCarry = ctx.data.on("rpc.opencode-queue.carry", async ({ data }) => {
       if (current() !== data.sessionID) return
       try {
         await ctx.data.session.sync(data.destination)
