@@ -62,7 +62,7 @@
     "@opentui/solid": "0.5.17",
     "@types/node": "^24.0.0",
     "effect": "4.0.1",
-    "solid-js": "^1.9.17",
+    "solid-js": "^1.9.18",
     "tsx": "^4.0.0",
     "typescript": "^6.0.3"
   },
