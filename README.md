@@ -58,7 +58,7 @@ Enter these in OpenCode's normal input:
 | `/queue:flush` | Release waiting entries up to the next carry or `/queue:after` entry. |
 | `/queue:apply_model` | Apply the selected model and variant to unsent entries, keeping their agents, files, and order. |
 
-Entries use the agent, model and variant selected when you submit them. If a turn or queued shell command is running, it keeps its own settings, and the prompt returns to them. In an idle session, your selection stays for your next message.
+Entries use the agent, model and variant selected when you submit them. If you queue something while a turn or queued shell command is running, that work keeps its own settings, and the prompt returns to them. In an idle session, your selection stays for your next message.
 
 ## Replay
 

@@ -1,6 +1,6 @@
 import { Plugin } from "@opencode/plugin/tui"
 import type { RpcClient } from "@opencode/client"
-import { createEffect, createMemo, createSignal, onCleanup } from "solid-js"
+import { createEffect, createMemo, createRoot, createSignal, onCleanup } from "solid-js"
 import { jsx } from "@opentui/solid/jsx-runtime"
 import { queueDisplay, timing } from "./src/summary.js"
 import { useTerminalDimensions, type BoxProps, type ScrollBoxProps, type TextProps } from "@opentui/solid"
@@ -103,7 +103,8 @@ export default Plugin.define({
     // CLI options take precedence over the server's per-location preference.
     const override = queueDisplay(ctx.options)
     if (override !== "none") {
-      const summary = watchSummary(ctx, rpc, current)
+      // Setup has no Solid owner to stop the watcher when the plugin is deactivated.
+      const summary = createRoot((dispose) => { offs.push(dispose); return watchSummary(ctx, rpc, current) })
       const shown = (display: "sidebar" | "native") => () => {
         const value = summary()
         return (override ?? value?.display) === display ? value : undefined

@@ -30,7 +30,7 @@ type Runtime = {
   busy: boolean; gate: Gate; generation: number; flight?: Entry; flushing: Set<string>; immediate: Set<string>
   handoff?: Barrier; worker?: Promise<void>; controller?: AbortController; error?: string; deleted: boolean
   interrupting?: boolean; flushSelection?: Selection; finish?: string; executionSelection?: Selection
-  startedSequence?: number; finishSequence?: number; outcome?: string; timer?: unknown; commandPrompt?: boolean
+  startedSequence?: number; finishSequence?: number; outcome?: string; timer?: unknown; commandPrompt?: Selection
 }
 const equal = (a: Selection | undefined, b: Selection) => a?.agent === b.agent && a?.model.id === b.model.id && a?.model.providerID === b.model.providerID && a?.model.variant === b.model.variant
 const empty = (): Saved => ({ items: [], stopped: false, receipts: {} })
@@ -190,8 +190,8 @@ export class QueueEngine {
     const immediate = !schedule && entry.kind !== "shell" && delivery !== "queue"
     // The composer commits its picked agent and model before running a slash
     // command. They belong to the queued entry, so restore those of running work.
-    // Shells also hold the session busy, but never reach a model checkpoint.
-    const active = state.executionSelection ?? (state.flight?.kind === "shell" ? state.flight.selection : undefined)
+    // Subagents and shells also hold the session busy without a model checkpoint.
+    const active = state.executionSelection ?? state.commandPrompt ?? (state.flight?.kind === "shell" ? state.flight.selection : undefined)
     if (native && !immediate && state.busy && active && equal(session.selection, input.selection) && !equal(active, input.selection)) {
       await this.host.select(id, active)
     }
@@ -290,7 +290,7 @@ export class QueueEngine {
     if (event === "rejected" && sequence !== undefined && sequence <= (state.startedSequence ?? 0)) return
     state.outcome = event
     // Execution events supersede a prompt observed during command dispatch.
-    if (event !== "rejected") state.commandPrompt = false
+    if (event !== "rejected") state.commandPrompt = undefined
     if (event === "deleted") {
       state.deleted = true; state.generation++; state.controller?.abort(); this.cancelHandoff(state)
       this.disarm(state)
@@ -329,7 +329,7 @@ export class QueueEngine {
     if (![...this.runtime.values()].some((state) => state.flight?.kind === "command")) return
     const { parentID } = await this.host.get(id)
     for (const state of [this.runtime.get(id), parentID && this.runtime.get(parentID)])
-      if (state && state.flight?.kind === "command") state.commandPrompt = true
+      if (state && state.flight?.kind === "command") state.commandPrompt = state.flight.selection
   }
 
   // Called before each primary model request. Hold the old step until its
@@ -451,7 +451,7 @@ export class QueueEngine {
       // Commands such as /queue:list finish without starting an execution.
       // Template and subagent commands submit a prompt before send resolves,
       // though the execution-started event can arrive later.
-      if (item.kind === "command") state.commandPrompt = false
+      if (item.kind === "command") state.commandPrompt = undefined
       else { state.busy = true; state.gate = "waiting" }
       try { await this.host.send(id, structuredClone(item), state.controller.signal) }
       finally { if (item.kind === "shell") state.busy = false }

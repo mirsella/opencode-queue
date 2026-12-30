@@ -815,6 +815,9 @@ for (const subagent of [false, true]) test(`only commands that submit a ${subage
     await f.engine.settled()
     assert.deepEqual(f.sent.map(({ item }) => item.prompt.text), ["/queue:list", "/review"])
     assert.equal((await f.engine.snapshot("one")).busy, true)
+    f.sessions.get("one")!.selection = B
+    await f.engine.submit(f.input("later", B), "queue")
+    assert.deepEqual(f.sessions.get("one")!.selection, A, "the coming execution keeps the command's selection")
     await f.engine.observe("one", "started")
     f.engine.completed("one", "stop")
     await f.engine.observe("one", "succeeded")
