@@ -1,5 +1,11 @@
 import type { Entry, Scheduled, Snapshot } from "./types.js"
 
+export function queueDisplay(options: Readonly<Record<string, any>>): "sidebar" | "native" | "none" | undefined {
+  const { display } = options
+  if (display === "sidebar" || display === "native" || display === "none") return display
+  if (options.sidebar?.enabled === false) return "none"
+}
+
 const text = (entry: Entry | Scheduled) => entry.kind === "carry" ? "Fresh session" : entry.prompt.text || "[attachments]"
 
 // Shared by /queue:list and the sidebar. `entries` is in the order that

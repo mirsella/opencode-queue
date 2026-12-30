@@ -9,7 +9,7 @@ import { formatDuration, offsetPrompt, shiftPrompt } from "./src/parser.js"
 import { QueueRpc } from "./src/rpc.js"
 import { dataDirectory, loadStore, queuePath, writeJSON } from "./src/storage.js"
 import { shell } from "./src/shell.js"
-import { summarize } from "./src/summary.js"
+import { queueDisplay, summarize } from "./src/summary.js"
 import { commands, type Command, type Entry, type Notification } from "./src/types.js"
 
 export { QueueRpc } from "./src/rpc.js"
@@ -133,8 +133,10 @@ export default Plugin.define({
       } finally { service.contexts.delete(ctx) }
     }
     try {
+      const display = queueDisplay(ctx.options) ?? "sidebar"
       const registration = await ctx.rpc.register(QueueRpc, {
-        snapshot: async ({ sessionID }) => ({ ...await engine.snapshot(sessionID), sidebar: ctx.options.sidebar?.enabled !== false }),
+        display: async () => ({ display }),
+        snapshot: async ({ sessionID }) => ({ ...await engine.snapshot(sessionID), sidebar: display === "sidebar" }),
         async submit(input, context) {
           try { return (await engine.submit(input)).snapshot }
           catch (error) { return context.error("queue.invalid", error instanceof Error ? error.message : String(error), {}) }

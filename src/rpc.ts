@@ -37,6 +37,7 @@ const Session = Schema.Struct({ sessionID: Schema.String }).pipe(Schema.toStanda
 export const QueueRpc = Rpc.define({
   id: "opencode-queue",
   methods: {
+    display: { input: Empty, output: Schema.Struct({ display: Schema.Literals(["sidebar", "native", "none"]) }).pipe(Schema.toStandardSchemaV1) },
     snapshot: { input: Session, output: Schema.Struct({ ...SnapshotSchema.fields, sidebar: Schema.Boolean }).pipe(Schema.toStandardSchemaV1) },
     submit: {
       input: Schema.Struct({ sessionID: Schema.String, requestID: Schema.String, prompt: PromptSchema, selection: SelectionSchema }).pipe(Schema.toStandardSchemaV1),

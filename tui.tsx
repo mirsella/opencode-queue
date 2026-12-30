@@ -1,11 +1,12 @@
 import { Plugin } from "@opencode/plugin/tui"
 import type { Context } from "@opencode/plugin/tui/context"
 import type { RpcClient } from "@opencode/client"
-import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js"
+import { createEffect, createMemo, createSignal, onCleanup } from "solid-js"
+import { jsx } from "@opentui/solid/jsx-runtime"
+import { queueDisplay, summarize } from "./src/summary.js"
+import type { Snapshot } from "./src/types.js"
 import { formatDuration } from "./src/parser.js"
 import { QueueRpc } from "./src/rpc.js"
-import { summarize } from "./src/summary.js"
-import type { Snapshot } from "./src/types.js"
 
 function timing(delay?: number, dueAt?: number) {
   if (dueAt === undefined) return delay === undefined ? "" : `⏱ wait ${formatDuration(delay)} `
@@ -14,7 +15,7 @@ function timing(delay?: number, dueAt?: number) {
   return `⏱ ${due.toLocaleString([], { ...date, hour: "numeric", minute: "2-digit" })} `
 }
 
-function QueueSidebar(props: { context: Context; rpc: RpcClient<typeof QueueRpc>; sessionID: string }) {
+function QueueSidebar(props: { context: Context; rpc: RpcClient<typeof QueueRpc>; sessionID: string; enabled: () => boolean }) {
   const theme = props.context.theme
   const [view, updateView] = props.context.storage.store("view", { initial: { open: true } })
   const [snapshot, setSnapshot] = createSignal<Snapshot>()
@@ -22,10 +23,11 @@ function QueueSidebar(props: { context: Context; rpc: RpcClient<typeof QueueRpc>
 
   const refresh = async () => {
     const current = ++attempt, sessionID = props.sessionID
+    if (!props.enabled()) { setSnapshot(undefined); return }
     const location = props.context.data.session.get(sessionID)?.location ?? props.context.location ?? props.context.data.location.default()
     try {
       const next = await props.rpc.snapshot({ sessionID }, { location })
-      if (current === attempt) setSnapshot(next.sidebar ? next as Snapshot : undefined)
+      if (current === attempt) setSnapshot(next as Snapshot)
     } catch (error) { console.error("[opencode-queue] Sidebar refresh failed", error) }
   }
 
@@ -48,48 +50,39 @@ function QueueSidebar(props: { context: Context; rpc: RpcClient<typeof QueueRpc>
     ] }
   })
 
-  return (
-    <Show when={panel()}>
-      {(current) => {
-        const collapsible = () => current().rows.length > 2
-        return (
-          <box>
-            <box flexDirection="row" gap={1} onMouseDown={() => {
-              if (!collapsible()) return
-              void updateView((draft) => { draft.open = !draft.open })
-                .catch((error) => console.error("[opencode-queue] Failed to persist sidebar state", error))
-            }}>
-              <Show when={collapsible()}><text fg={theme.text.base}>{view.open ? "▼" : "▶"}</text></Show>
-              <text fg={theme.text.base}><b>Queue</b></text>
-            </box>
-            <text fg={theme.text.muted} wrapMode="none" truncate>{current().status}</text>
-            <Show when={current().error}>
-              <text fg={theme.text.feedback.error.base} wrapMode="word">{current().error}</text>
-            </Show>
-            <Show when={!collapsible() || view.open}>
-              <For each={current().rows}>
-                {(row) => (
-                  <box flexDirection="row">
-                    <text fg={theme.text.muted} wrapMode="none" flexShrink={0}>{row.label}</text>
-                    <text fg={theme.text.base} wrapMode="none" truncate flexGrow={1} flexShrink={1} minWidth={0}>{row.text.replace(/\s+/g, " ")}</text>
-                  </box>
-                )}
-              </For>
-            </Show>
-          </box>
-        )
-      }}
-    </Show>
-  )
+  // Use the runtime directly: older hosts skip JSX compilation in node_modules.
+  return jsx("box", {
+    get visible() { return !!panel() },
+    get children() {
+      const current = panel()
+      if (!current) return []
+      const collapsible = current.rows.length > 2
+      return [
+        jsx("box", { flexDirection: "row", gap: 1, onMouseDown() {
+          if (!collapsible) return
+          void updateView((draft) => { draft.open = !draft.open })
+            .catch((error) => console.error("[opencode-queue] Failed to persist sidebar state", error))
+        }, children: [
+          collapsible && jsx("text", { fg: theme.text.base, children: view.open ? "▼" : "▶" }),
+          jsx("text", { fg: theme.text.base, children: jsx("b", { children: "Queue" }) }),
+        ] }),
+        jsx("text", { fg: theme.text.muted, wrapMode: "none", truncate: true, children: current.status }),
+        current.error && jsx("text", { fg: theme.text.feedback.error.base, wrapMode: "word", children: current.error }),
+        (!collapsible || view.open) && current.rows.map((row) => jsx("box", { flexDirection: "row", children: [
+          jsx("text", { fg: theme.text.muted, wrapMode: "none", flexShrink: 0, children: row.label }),
+          jsx("text", { fg: theme.text.base, wrapMode: "none", truncate: true, flexGrow: 1, flexShrink: 1, minWidth: 0, children: row.text.replace(/\s+/g, " ") }),
+        ] })),
+      ]
+    },
+  })
 }
 
 export default Plugin.define({
   id: "opencode-queue",
-  setup(ctx) {
+  async setup(ctx) {
     const rpc = ctx.client.rpc(QueueRpc)
     const current = () => { const route = ctx.ui.router.current(); return route.type === "session" ? route.sessionID : undefined }
     const failed = (error: unknown) => ctx.ui.toast.show({ title: "Queue", message: error instanceof Error ? error.message : String(error), variant: "error" })
-    // rpc.events.on stops for good when the server connection drops; ctx.data.on doesn't.
     const offReport = ctx.data.on("rpc.opencode-queue.report", ({ data }) => {
       if (current() !== data.sessionID) return
       if (data.list) void ctx.ui.dialog.alert({ title: "Queue", message: data.message }).catch(failed)
@@ -104,12 +97,33 @@ export default Plugin.define({
         ctx.ui.router.navigate({ type: "session", sessionID: data.destination })
       } catch (error) { failed(error) }
     })
-    // opencode.json options only reach the server plugin, which reports them in
-    // each snapshot. These are the options from cli.json.
-    const offSidebar = ctx.options.sidebar?.enabled === false ? undefined : ctx.ui.slot({
-      append: "sidebar.content",
-      render: (input) => <QueueSidebar context={ctx} rpc={rpc} sessionID={input.sessionID} />,
+    // CLI options take precedence over the server's per-location preference.
+    const override = queueDisplay(ctx.options)
+    const [display, setDisplay] = createSignal(override)
+    if (!override) createEffect(() => {
+      const id = current()
+      const location = (id && ctx.data.session.get(id)?.location) || ctx.location || ctx.data.location.default()
+      let revision = 0
+      const refresh = async () => {
+        const request = ++revision
+        try {
+          const next = await rpc.display({}, { location })
+          if (request === revision) setDisplay(next.display)
+        } catch { /* The server plugin may still be starting. */ }
+      }
+      onCleanup(() => { revision++ })
+      onCleanup(ctx.data.on("server.connected", refresh))
+      onCleanup(ctx.data.on("plugin.updated", refresh))
+      void refresh()
     })
-    return () => { offReport(); offCarry(); offSidebar?.() }
+    const offSidebar = override && override !== "sidebar" ? undefined : ctx.ui.slot({
+      append: "sidebar.content",
+      render: (input) => QueueSidebar({ context: ctx, rpc, get sessionID() { return input.sessionID }, enabled: () => display() === "sidebar" }),
+    })
+    // Load the row separately. OpenCode needs the exact .ts path to supply its UI modules.
+    const offRow = override && override !== "native" ? undefined : await import("./src/row.ts")
+      .then(({ registerRow }) => registerRow(ctx, rpc, failed, () => display() === "native"))
+      .catch(() => undefined)
+    return () => { offReport(); offCarry(); offRow?.(); offSidebar?.() }
   },
 })

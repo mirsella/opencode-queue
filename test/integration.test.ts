@@ -16,7 +16,7 @@ type Request = { label: string; model: string; variant?: string; body: Record<st
 const A: Selection = { agent: "build", model: { providerID: "queue-test", id: "a", variant: "xhigh" } }
 const B: Selection = { agent: "plan", model: { providerID: "queue-test", id: "b", variant: "high" } }
 const events: V2Event[] = [], requests: Request[] = [], changed = new EventEmitter()
-let root: string, directory: string, child: ChildProcess, log = "", client: ReturnType<typeof OpenCode.make>, queue: ReturnType<typeof makeQueue>
+let root: string, directory: string, plugin: string, child: ChildProcess, log = "", client: ReturnType<typeof OpenCode.make>, queue: ReturnType<typeof makeQueue>
 function makeQueue(client: ReturnType<typeof OpenCode.make>) {
   const rpc = client.rpc(QueueRpc)
   const options = () => ({ location: { directory } })
@@ -119,7 +119,8 @@ before(async () => {
   assert.equal((await once(commit, "exit"))[0], 0)
   await new Promise<void>((resolve) => mock.listen(0, "127.0.0.1", resolve))
   mockPort = (mock.address() as { port: number }).port
-  const plugin = join(root, "plugin"); await mkdir(plugin)
+  // OpenCode's module loader treats installed plugins differently from local sources.
+  plugin = join(root, "node_modules", "opencode-queue"); await mkdir(plugin, { recursive: true })
   for (const file of ["package.json", "index.ts", "tui.tsx"]) await copyFile(resolve(file), join(plugin, file))
   await cp(resolve("src"), join(plugin, "src"), { recursive: true })
   await symlink(resolve("node_modules"), join(plugin, "node_modules"), "dir")
@@ -444,10 +445,24 @@ async function launchTui(id: string, cols: number) {
   return { ui, plain, close }
 }
 
-test("native TUI slash commands queue privately and list entries in the native dialog", { timeout: 40_000 }, async () => {
+async function setDisplay(display: "native" | "none", keybinds = {}) {
+  const config = join(root, "config", "opencode")
+  await mkdir(config, { recursive: true })
+  const file = join(config, "cli.json")
+  await writeFile(file, JSON.stringify({ plugins: [{ package: plugin, options: { display } }], keybinds }))
+  return () => rm(file)
+}
+
+for (const row of [true, false]) test(`native TUI queues privately and lists entries ${row ? "with" : "without"} the preview`, { timeout: 40_000 }, async (t) => {
+  t.after(await setDisplay("native"))
+  if (!row) {
+    const file = join(plugin, "src", "row.ts")
+    await rm(file)
+    t.after(() => copyFile(resolve("src/row.ts"), file))
+  }
   const id = await create()
   await client.session.switchModel({ sessionID: id, model: { providerID: "queue-test", id: "a" } })
-  const { ui, plain, close } = await launchTui(id, 120)
+  const { ui, plain, close } = await launchTui(id, 160)
   async function snapshot(predicate: (snapshot: Awaited<ReturnType<typeof queue.snapshot>>) => boolean) {
     await new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => { off(); reject(new Error(`TUI submit did not reach expected state\n${plain().slice(-6000)}`)) }, 10_000)
@@ -474,13 +489,33 @@ test("native TUI slash commands queue privately and list entries in the native d
     assert.equal(saved.items[0]?.selection?.model.id, "a")
     assert.equal(saved.items[0]?.selection?.model.variant, "default")
     assert.ok(!JSON.stringify(await client.session.context({ sessionID: id })).includes("queue-test:tui"))
+    const preview = "1 waiting · paused · [queue-test:tui]"
+    if (row) await wait(() => plain().includes(preview) ? true : undefined, "live queue preview")
+    assert.ok(!plain().includes("1. [queue-test:tui]"))
     ui.stdin!.write("/queue:list ")
     await wait(() => plain().includes("/queue:list") ? true : undefined, "native list command input")
     ui.stdin!.write("\r")
     await wait(() => plain().includes("1. [queue-test:tui]") ? true : undefined, "native queue listing")
+    assert.equal(plain().includes(preview), row)
     assert.ok(!plain().includes("Ctrl+Q opens queue input"))
   } catch (error) { throw new Error(`${error instanceof Error ? error.message : JSON.stringify(error)}\n${log.slice(-2000)}\n${plain().slice(-2000)}`, { cause: error }) }
   finally { await close() }
+})
+
+test("none hides both displays and leaves the queue dialog available", { timeout: 40_000 }, async (t) => {
+  t.after(await setDisplay("none"))
+  const id = await create()
+  await submit(id, "/queue:stop")
+  await submit(id, "/queue hidden prompt")
+  const { ui, plain, close } = await launchTui(id, 160)
+  try {
+    await wait(() => plain().includes("ctrl+p") ? true : undefined, "TUI ready")
+    ui.stdin!.write("/queue:list ")
+    await wait(() => plain().includes("/queue:list") ? true : undefined, "list input")
+    assert.ok(!plain().includes("hidden prompt"))
+    ui.stdin!.write("\r")
+    await wait(() => plain().includes("1. hidden prompt") ? true : undefined, "queue dialog")
+  } finally { await close() }
 })
 
 test("the sidebar panel numbers entries, shows their timing and respects the plugin option", { timeout: 40_000 }, async () => {
@@ -494,12 +529,18 @@ test("the sidebar panel numbers entries, shows their timing and respects the plu
     for (const text of ["2 waiting · 1 scheduled · paused", "1. first entry", "2. ⏱ wait 30m delayed entry"])
       await wait(() => plain().includes(text) ? true : undefined, `sidebar text ${text}`)
     await wait(() => /3\. ⏱ \w+ \d+, [\d:]+\s[AP]M .*entry/.test(plain()) ? true : undefined, "sidebar due time")
+    assert.ok(!plain().includes("paused · first entry"))
   } catch (error) { throw new Error(`${error instanceof Error ? error.message : JSON.stringify(error)}\n${plain().slice(-2000)}`, { cause: error }) }
   finally { await close() }
 
   assert.equal((await queue.snapshot({ sessionID: id })).sidebar, true)
   const disabled = join(root, "sidebar-disabled"); await mkdir(disabled)
-  await writeFile(join(disabled, "opencode.json"), JSON.stringify({ plugins: [{ package: join(root, "plugin"), options: { sidebar: { enabled: false } } }, join(root, "helper")] }))
+  await writeFile(join(disabled, "opencode.json"), JSON.stringify({ plugins: [{ package: plugin, options: { sidebar: { enabled: false } } }, join(root, "helper")] }))
   await waitForPlugins(disabled)
   assert.equal((await client.rpc(QueueRpc).snapshot({ sessionID: id }, { location: { directory: disabled } })).sidebar, false)
+  assert.deepEqual(await client.rpc(QueueRpc).display({}, { location: { directory: disabled } }), { display: "none" })
+  const native = join(root, "native-display"); await mkdir(native)
+  await writeFile(join(native, "opencode.json"), JSON.stringify({ plugins: [{ package: plugin, options: { display: "native" } }, join(root, "helper")] }))
+  await waitForPlugins(native)
+  assert.deepEqual(await client.rpc(QueueRpc).display({}, { location: { directory: native } }), { display: "native" })
 })

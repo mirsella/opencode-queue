@@ -26,6 +26,7 @@
     "src/engine.ts",
     "src/migration.ts",
     "src/parser.ts",
+    "src/row.ts",
     "src/rpc.ts",
     "src/shell.ts",
     "src/storage.ts",
