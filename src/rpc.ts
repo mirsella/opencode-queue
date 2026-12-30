@@ -34,10 +34,24 @@ const SnapshotSchema = Schema.Struct({
 })
 const Empty = Schema.Struct({}).pipe(Schema.toStandardSchemaV1)
 const Session = Schema.Struct({ sessionID: Schema.String }).pipe(Schema.toStandardSchemaV1)
+const ListEntries = Schema.Array(Schema.Struct({ text: Schema.String, model: Schema.String, timing: Schema.String }))
+const QueueList = Schema.Struct({
+  state: Schema.Literals(["running", "paused", "suspended"]), error: Schema.optionalKey(Schema.String),
+  waiting: ListEntries, scheduled: ListEntries,
+})
+export type QueueList = typeof QueueList.Type
+const QueueSummary = Schema.Struct({
+  display: Schema.Literals(["sidebar", "native", "none"]),
+  state: QueueList.fields.state, status: Schema.String, error: Schema.optionalKey(Schema.String),
+  waiting: Schema.Int, scheduled: Schema.Int, sending: Schema.Array(Schema.String),
+  entries: Schema.Array(Schema.Struct({ text: Schema.String, delay: Schema.optionalKey(Schema.Int), dueAt: Schema.optionalKey(Schema.Int) })),
+})
+export type QueueSummary = typeof QueueSummary.Type
 export const QueueRpc = Rpc.define({
   id: "opencode-queue",
   methods: {
-    snapshot: { input: Session, output: Schema.Struct({ ...SnapshotSchema.fields, sidebar: Schema.Boolean }).pipe(Schema.toStandardSchemaV1) },
+    snapshot: { input: Session, output: SnapshotSchema.pipe(Schema.toStandardSchemaV1) },
+    summary: { input: Session, output: QueueSummary.pipe(Schema.toStandardSchemaV1) },
     submit: {
       input: Schema.Struct({ sessionID: Schema.String, requestID: Schema.String, prompt: PromptSchema, selection: SelectionSchema }).pipe(Schema.toStandardSchemaV1),
       output: SnapshotSchema.pipe(Schema.toStandardSchemaV1),
@@ -46,7 +60,8 @@ export const QueueRpc = Rpc.define({
     abort: { input: Session, output: Empty },
   },
   events: {
-    report: { schema: Schema.Struct({ sessionID: Schema.String, message: Schema.String, list: Schema.Boolean }).pipe(Schema.toStandardSchemaV1) },
+    report: { schema: Schema.Struct({ sessionID: Schema.String, message: Schema.String, list: Schema.Boolean,
+      view: Schema.optionalKey(QueueList) }).pipe(Schema.toStandardSchemaV1) },
     changed: { schema: Session },
     carry: { schema: Schema.Struct({ sessionID: Schema.String, destination: Schema.String }).pipe(Schema.toStandardSchemaV1) },
   },

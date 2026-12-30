@@ -211,6 +211,21 @@ test("native list feedback follows parsed commands and treats attachment-only in
   } finally { await f.engine.dispose() }
 })
 
+test("summaries shorten entries and leave their attachments out", async () => {
+  const f = fixture()
+  try {
+    await f.submit("/queue:stop")
+    await f.submit("/queue:in 2h first\nscheduled")
+    await f.submit("/queue", A, { prompt: { text: "/queue", files: [{ uri: "data:text/plain," + "x".repeat(100_000) }] } })
+    await f.submit("/queue:front " + "y".repeat(10_000))
+    const { entries: [long, files, scheduled], ...summary } = await f.engine.summary("one")
+    assert.deepEqual(summary, { state: "paused", status: "2 waiting · 1 scheduled · paused", waiting: 2, scheduled: 1, sending: [] })
+    assert.deepEqual([long, files], [{ text: "y".repeat(511) + "…" }, { text: "[attachments]" }])
+    assert.equal(scheduled?.text, "first scheduled")
+    assert.ok(scheduled.dueAt)
+  } finally { await f.engine.dispose() }
+})
+
 test("private FIFO advances once per successful completed execution", async () => {
   const f = fixture()
   await f.engine.observe("one", "started")
@@ -784,6 +799,50 @@ test("deleting a session during lookup cannot resurrect its queue", async () => 
   await f.engine.dispose()
 })
 
+for (const subagent of [false, true]) test(`only commands that submit a ${subagent ? "subagent" : "session"} prompt wait for an execution`, async () => {
+  const f = fixture(), send = f.host.send
+  f.sessions.set("child", { ...f.sessions.get("one")!, id: "child", parentID: "one" })
+  f.host.send = async (id, item, signal) => {
+    if (item.kind === "command" && item.command === "review") await f.engine.prompted(subagent ? "child" : id)
+    await send(id, item, signal)
+  }
+  try {
+    await f.submit("/queue:stop")
+    await f.submit("/queue /queue:list")
+    await f.submit("/queue /review")
+    await f.submit("/queue following")
+    await f.submit("/queue:start")
+    await f.engine.settled()
+    assert.deepEqual(f.sent.map(({ item }) => item.prompt.text), ["/queue:list", "/review"])
+    assert.equal((await f.engine.snapshot("one")).busy, true)
+    f.sessions.get("one")!.selection = B
+    await f.engine.submit(f.input("later", B), "queue")
+    assert.deepEqual(f.sessions.get("one")!.selection, A, "the coming execution keeps the command's selection")
+    await f.engine.observe("one", "started")
+    f.engine.completed("one", "stop")
+    await f.engine.observe("one", "succeeded")
+    await f.engine.settled()
+    assert.equal(f.sent[2]?.item.prompt.text, "following")
+  } finally { await f.engine.dispose() }
+})
+
+test("a command that finishes during dispatch does not reopen a completed execution", async () => {
+  const f = fixture()
+  f.host.send = async (id) => {
+    await f.engine.prompted(id)
+    await f.engine.observe(id, "started")
+    f.engine.completed(id, "stop")
+    await f.engine.observe(id, "succeeded")
+  }
+  try {
+    await f.submit("/queue /review")
+    await f.engine.settled()
+    const snapshot = await f.engine.snapshot("one")
+    assert.equal(snapshot.busy, false)
+    assert.equal(snapshot.gate, "ready")
+  } finally { await f.engine.dispose() }
+})
+
 test("shells wait while busy and successful shells advance without starting a model turn", async () => {
   const f = fixture()
   await f.engine.observe("one", "started")
@@ -932,13 +991,86 @@ test("a failed carry cancellation rollback keeps the destination and its saved e
   await f.engine.dispose()
 })
 
+test("RPC submissions, controls and stale native selections leave the session alone", async () => {
+  const f = fixture()
+  try {
+    await f.engine.observe("one", "started")
+    await f.engine.checkpoint("one", A)
+    const session = f.sessions.get("one")!
+    session.selection = B
+    await f.submit("/queue via RPC", B)
+    await f.engine.submit(f.input("", B), "queue:apply_model")
+    session.selection = { ...B, model: { ...B.model, variant: "default" } }
+    await f.engine.submit(f.input("earlier choice", B), "q")
+    assert.deepEqual(f.actions, [])
+    assert.deepEqual((await f.engine.snapshot("one")).items.map((item) => item.selection), [B, B])
+  } finally { await f.engine.dispose() }
+})
+
+test("native queue:now shells preserve the running model until the shell can run", async () => {
+  const f = fixture()
+  try {
+    await f.engine.observe("one", "started")
+    await f.engine.checkpoint("one", A)
+    const session = f.sessions.get("one")!
+    session.selection = B
+    await f.engine.submit(f.input("!pwd", B), "queue:now")
+    assert.deepEqual(session.selection, A)
+    assert.equal(f.sent.length, 0)
+    f.engine.completed("one", "stop")
+    await f.engine.observe("one", "succeeded")
+    await f.engine.settled()
+    assert.equal(f.sent[0]?.item.kind, "shell")
+    assert.deepEqual(session.selection, B)
+  } finally { await f.engine.dispose() }
+})
+
+test("native scheduling during a shell restores its selection without a model checkpoint", async () => {
+  const f = fixture(), entered = deferred(), held = deferred()
+  f.host.send = async () => { entered.resolve(); await held.promise }
+  try {
+    await f.submit("/queue !pwd")
+    await entered.promise
+    const session = f.sessions.get("one")!
+    session.selection = B
+    await f.engine.submit(f.input("1h later", B), "queue:in")
+    assert.deepEqual(session.selection, A)
+    const summary = await f.engine.summary("one")
+    assert.deepEqual([summary.waiting, summary.scheduled, summary.sending], [0, 1, ["!pwd"]])
+    held.resolve(); await f.engine.settled()
+    assert.deepEqual(session.selection, A)
+    assert.deepEqual((await f.engine.snapshot("one")).scheduled[0]?.selection, B)
+  } finally { held.resolve(); await f.engine.dispose() }
+})
+
+test("queueing a variant during a native handoff preserves both selections", async () => {
+  const f = fixture()
+  try {
+    await f.engine.observe("one", "started")
+    await f.engine.checkpoint("one", A)
+    const session = f.sessions.get("one")!
+    session.selection = B
+    await f.engine.submit(f.input("now", B), "queue:now")
+    await f.wait((snapshot) => snapshot.handoff)
+    const later = { ...A, model: { ...A.model, variant: "high" } }
+    session.selection = later
+    await f.engine.submit(f.input("1h later", later), "queue:in")
+    assert.deepEqual(session.selection, A)
+    assert.deepEqual((await f.engine.snapshot("one")).scheduled[0]?.selection, later)
+    await f.engine.checkpoint("one", A)
+    await f.engine.settled()
+    assert.deepEqual(session.selection, B)
+    assert.deepEqual(f.sent.map(({ item }) => item.prompt.text), ["now"])
+  } finally { await f.engine.dispose() }
+})
+
 test("native selection changes still hand off from the running model at a checkpoint", async () => {
   const f = fixture()
   try {
     await f.engine.observe("one", "started")
     await f.engine.checkpoint("one", A)
     f.sessions.get("one")!.selection = structuredClone(B)
-    await f.submit("/queue:now changed", B)
+    await f.engine.submit(f.input("changed", B), "queue:now")
     await f.wait((snapshot) => snapshot.handoff)
     assert.equal(f.sent.length, 0)
     await f.engine.checkpoint("one", A)

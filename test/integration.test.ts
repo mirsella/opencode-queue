@@ -16,12 +16,13 @@ type Request = { label: string; model: string; variant?: string; body: Record<st
 const A: Selection = { agent: "build", model: { providerID: "queue-test", id: "a", variant: "xhigh" } }
 const B: Selection = { agent: "plan", model: { providerID: "queue-test", id: "b", variant: "high" } }
 const events: V2Event[] = [], requests: Request[] = [], changed = new EventEmitter()
-let root: string, directory: string, child: ChildProcess, log = "", client: ReturnType<typeof OpenCode.make>, queue: ReturnType<typeof makeQueue>
+let root: string, directory: string, plugin: string, child: ChildProcess, log = "", client: ReturnType<typeof OpenCode.make>, queue: ReturnType<typeof makeQueue>
 function makeQueue(client: ReturnType<typeof OpenCode.make>) {
   const rpc = client.rpc(QueueRpc)
   const options = () => ({ location: { directory } })
   return { events: rpc.events,
     snapshot: (input: Parameters<typeof rpc.snapshot>[0]) => rpc.snapshot(input, options()),
+    summary: (input: Parameters<typeof rpc.summary>[0]) => rpc.summary(input, options()),
     submit: (input: Parameters<typeof rpc.submit>[0]) => rpc.submit(input, options()),
     abort: (input: Parameters<typeof rpc.abort>[0]) => rpc.abort(input, options()),
   }
@@ -119,7 +120,8 @@ before(async () => {
   assert.equal((await once(commit, "exit"))[0], 0)
   await new Promise<void>((resolve) => mock.listen(0, "127.0.0.1", resolve))
   mockPort = (mock.address() as { port: number }).port
-  const plugin = join(root, "plugin"); await mkdir(plugin)
+  // OpenCode's module loader treats installed plugins differently from local sources.
+  plugin = join(root, "node_modules", "opencode-queue"); await mkdir(plugin, { recursive: true })
   for (const file of ["package.json", "index.ts", "tui.tsx"]) await copyFile(resolve(file), join(plugin, file))
   await cp(resolve("src"), join(plugin, "src"), { recursive: true })
   await symlink(resolve("node_modules"), join(plugin, "node_modules"), "dir")
@@ -129,9 +131,10 @@ before(async () => {
   await symlink(resolve("node_modules"), join(helper, "node_modules"), "dir")
   await writeFile(join(directory, "opencode.json"), JSON.stringify({
     plugins: [plugin, helper], model: "queue-test/a#xhigh",
+    agents: { plan: { model: "queue-test/b#high" } },
     providers: { "queue-test": { package: "@ai-sdk/openai-compatible", settings: { baseURL: `http://127.0.0.1:${mockPort}/v1`, apiKey: "integration-test" },
       models: Object.fromEntries(["a", "b"].map((id) => [id, { name: `Queue test ${id}`, capabilities: { tools: true }, limit: { context: 128_000, output: 2_048 }, variants: ["xhigh", "high"].map((variant) => ({ id: variant, headers: { "x-queue-variant": variant } })) }])) } },
-    commands: { "test-review": { template: "[queue-test:review] $ARGUMENTS" } },
+    commands: { "test-review": { template: "[queue-test:review] $ARGUMENTS" }, "test-subagent": { template: "[queue-test:subagent]", agent: "general" } },
   }))
   await startServer()
 }, { timeout: 60_000 })
@@ -166,6 +169,46 @@ test("v2 loads both plugins and privately replays saved model/agent/variant afte
   const assistants = context.filter((message) => message.type === "assistant")
   assert.ok(assistants.some((message) => message.model.id === "b" && message.agent === "plan"), JSON.stringify(assistants))
   assert.ok(events.slice(start).some((event) => event.type === "session.execution.succeeded"))
+})
+
+test("native queue selection leaves a running tool and its continuation alone until replay", { timeout: 30_000 }, async () => {
+  const sessionID = await create(), start = events.length
+  await client.session.prompt({ sessionID, text: "[queue-test:ongoing]" })
+  const first = await request("ongoing")
+  assert.equal(first.model, "a"); assert.equal(first.variant, "xhigh")
+  const tool = first.body.tools.find((tool: any) => tool.function.name.includes("queue_test_checkpoint"))
+  assert.ok(tool)
+  reply(first, tool.function.name)
+  const gates = client.rpc(TestRpc), options = { location: { directory } }
+  await gates.wait({}, options)
+  const next = requests.length
+  try {
+    // Enter in the native composer commits the picker selection before dispatching the slash command.
+    await client.session.switchAgent({ sessionID, agent: B.agent })
+    await client.session.switchModel({ sessionID, model: B.model })
+    await client.session.command({ sessionID, name: "queue", text: "[queue-test:queued]" })
+    const saved = await queue.snapshot({ sessionID })
+    assert.equal(saved.items.length, 1)
+    assert.deepEqual(saved.items[0]?.selection, B)
+    assert.equal(saved.busy, true)
+    assert.equal(saved.handoff, false)
+    assert.equal(requests.length, next)
+    const { agent, model } = await client.session.get({ sessionID })
+    assert.deepEqual({ agent, model }, A)
+  } finally { await gates.release({}, options) }
+  const continuation = await request("ongoing", next)
+  assert.equal(continuation.model, "a"); assert.equal(continuation.variant, "xhigh")
+  assert.ok(JSON.stringify(continuation.body).includes("checkpoint released"))
+  assert.ok(!JSON.stringify(continuation.body).includes("queue-test:queued"))
+  reply(continuation)
+  const queued = await request("queued")
+  assert.equal(queued.model, "b"); assert.equal(queued.variant, "high")
+  const executions = () => events.slice(start).filter((event) => "sessionID" in event.data && event.data.sessionID === sessionID &&
+    event.type.startsWith("session.execution.")).map((event) => event.type)
+  reply(queued)
+  await wait(() => executions().filter((type) => type === "session.execution.succeeded")[1], "both turns to finish")
+  assert.deepEqual(executions(),
+    ["session.execution.started", "session.execution.succeeded", "session.execution.started", "session.execution.succeeded"])
 })
 
 test("native scheduling commands expose due times and release delayed prompts", { timeout: 30_000 }, async () => {
@@ -215,6 +258,36 @@ test("live selection handoff waits for a tool checkpoint, interrupts the old tur
   await wait(() => events.slice(eventStart).find((event) => event.type === "session.execution.interrupted" && event.data.sessionID === id), "checkpoint interruption")
   const finish = events.length; reply(second); await terminal(id, finish)
   assert.equal((await queue.snapshot({ sessionID: id })).gate, "ready")
+})
+
+test("replaying a command without a model turn releases the next entry", { timeout: 30_000 }, async () => {
+  const sessionID = await create(), start = events.length
+  await submit(sessionID, "/queue:stop")
+  await submit(sessionID, "/queue /queue:list")
+  await submit(sessionID, "/queue [queue-test:after-list]")
+  await submit(sessionID, "/queue:start")
+  const next = await request("after-list")
+  assert.ok(events.slice(start).some((event) => event.type === "rpc.opencode-queue.report" &&
+    (event.data as any).sessionID === sessionID && (event.data as any).list))
+  reply(next); await terminal(sessionID, start)
+  assert.equal((await queue.snapshot({ sessionID })).items.length, 0)
+})
+
+test("a queued subagent command holds the next entry until its result has been handled", { timeout: 30_000 }, async () => {
+  const sessionID = await create()
+  await submit(sessionID, "/queue:stop")
+  await submit(sessionID, "/queue /test-subagent")
+  await submit(sessionID, "/queue [queue-test:after-subagent]")
+  const start = requests.length
+  await submit(sessionID, "/queue:start")
+  const child = await request("subagent", start)
+  reply(child)
+  const result = await wait(() => requests.slice(start).find((item) => item !== child), "subagent result")
+  assert.notEqual(result.label, "after-subagent")
+  assert.equal((await queue.snapshot({ sessionID })).items.length, 1)
+  reply(result)
+  const next = await request("after-subagent", start), end = events.length
+  reply(next); await terminal(sessionID, end)
 })
 
 test("queued custom commands, missing-command fallback, shells, carries and pause controls use native v2 sessions", { timeout: 30_000 }, async () => {
@@ -397,6 +470,8 @@ test("queue edits keep inherited files, can become shells, and report invalid ta
   const id = await create(), uri = `data:text/plain;base64,${Buffer.from("edited attachment").toString("base64")}`
   await submit(id, "/queue:stop")
   await submit(id, "/queue [queue-test:edit-file]", A, [{ uri }])
+  assert.deepEqual(await queue.summary({ sessionID: id }), { display: "sidebar", state: "paused", status: "1 waiting · paused",
+    waiting: 1, scheduled: 0, sending: [], entries: [{ text: "[queue-test:edit-file]" }] })
   await client.session.command({ sessionID: id, name: "queue:edit", text: "[queue-test:edit-file-text] " })
   let saved = await queue.snapshot({ sessionID: id })
   assert.equal(saved.items[0]?.prompt.text, "[queue-test:edit-file-text]")
@@ -441,13 +516,31 @@ async function launchTui(id: string, cols: number) {
     kill("SIGTERM")
     try { await closed } finally { clearTimeout(timer) }
   }
+  // Enter does nothing until the composer has loaded its agent and model.
+  try { await wait(() => plain().includes("Queue test a") ? true : undefined, "TUI ready") }
+  catch (error) { await close(); throw new Error(`TUI did not start\n${plain().slice(-2000)}`, { cause: error }) }
   return { ui, plain, close }
 }
 
-test("native TUI slash commands queue privately and list entries in the native dialog", { timeout: 40_000 }, async () => {
+async function setDisplay(display: "native" | "none", keybinds = {}) {
+  const config = join(root, "config", "opencode")
+  await mkdir(config, { recursive: true })
+  const file = join(config, "cli.json")
+  await writeFile(file, JSON.stringify({ plugins: [{ package: plugin, options: { display } }], keybinds }))
+  return () => rm(file)
+}
+
+for (const row of [true, false]) test(`native TUI queues privately and lists entries ${row ? "with" : "without"} the preview`, { timeout: 40_000 }, async (t) => {
+  t.after(await setDisplay("native", row ? {} : { "input.submit": "f6", "prompt.submit": "f7" }))
+  if (!row) {
+    const file = join(plugin, "src", "row.ts")
+    await rm(file)
+    t.after(() => copyFile(resolve("src/row.ts"), file))
+  }
+  const submitInput = row ? "\r" : "\x1b[17~", submitPrompt = row ? "\r" : "\x1b[18~"
   const id = await create()
   await client.session.switchModel({ sessionID: id, model: { providerID: "queue-test", id: "a" } })
-  const { ui, plain, close } = await launchTui(id, 120)
+  const { ui, plain, close } = await launchTui(id, 160)
   async function snapshot(predicate: (snapshot: Awaited<ReturnType<typeof queue.snapshot>>) => boolean) {
     await new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => { off(); reject(new Error(`TUI submit did not reach expected state\n${plain().slice(-6000)}`)) }, 10_000)
@@ -460,27 +553,61 @@ test("native TUI slash commands queue privately and list entries in the native d
     })
   }
   try {
-    await wait(() => plain().includes("ctrl+p") ? true : undefined, "TUI ready")
     ui.stdin!.write("/queue:stop ")
     await wait(() => plain().includes("/queue:stop") ? true : undefined, "native pause command input")
-    ui.stdin!.write("\r")
+    ui.stdin!.write(submitInput)
     await snapshot((value) => value.stopped)
+    ui.stdin!.write("\x14") // Ctrl+T selects xhigh for the queued entry.
+    await wait(() => plain().includes("xhigh") ? true : undefined, "picked variant")
     ui.stdin!.write("/queue [queue-test:tui]")
     await wait(() => plain().includes("[queue-test:tui]") ? true : undefined, "native queue command input")
-    ui.stdin!.write("\r")
+    ui.stdin!.write(submitInput)
     await snapshot((value) => value.items.length === 1)
     const saved = await queue.snapshot({ sessionID: id })
     assert.equal(saved.items[0]?.prompt.text, "[queue-test:tui]")
     assert.equal(saved.items[0]?.selection?.model.id, "a")
-    assert.equal(saved.items[0]?.selection?.model.variant, "default")
+    assert.equal(saved.items[0]?.selection?.model.variant, "xhigh")
     assert.ok(!JSON.stringify(await client.session.context({ sessionID: id })).includes("queue-test:tui"))
+    const preview = "1 waiting · paused · [queue-test:tui]"
+    if (row) await wait(() => plain().includes(preview) ? true : undefined, "live queue preview")
+    assert.ok(!plain().includes("1. [queue-test:tui]"))
+    const offset = plain().length
+    ui.stdin!.write("\x1b[Z") // Shift+Tab picks Plan and its configured model.
+    await wait(() => /plan/i.test(plain().slice(offset)) ? true : undefined, "picked agent")
+    ui.stdin!.write("/queue:in 1h [queue-test:later]")
+    await wait(() => plain().includes("[queue-test:later]") ? true : undefined, "native scheduled command input")
+    ui.stdin!.write(submitPrompt)
+    await snapshot((value) => value.scheduled.length === 1)
+    assert.deepEqual((await queue.snapshot({ sessionID: id })).scheduled[0]?.selection, B)
     ui.stdin!.write("/queue:list ")
     await wait(() => plain().includes("/queue:list") ? true : undefined, "native list command input")
-    ui.stdin!.write("\r")
-    await wait(() => plain().includes("1. [queue-test:tui]") ? true : undefined, "native queue listing")
+    ui.stdin!.write(submitInput)
+    await wait(() => plain().includes("plan · queue-test/b (high)") ? true : undefined, "scheduled entry's saved selection")
+    assert.ok(plain().includes("Waiting · 1"))
+    assert.ok(plain().includes("1. [queue-test:tui]"))
+    assert.ok(plain().includes("Scheduled · 1"))
+    assert.ok(plain().includes("2. [queue-test:later]"))
+    const { agent, model } = await client.session.get({ sessionID: id })
+    assert.deepEqual({ agent, model }, B, "an idle session keeps the picked agent and model")
+    assert.equal(plain().includes(preview), row)
     assert.ok(!plain().includes("Ctrl+Q opens queue input"))
   } catch (error) { throw new Error(`${error instanceof Error ? error.message : JSON.stringify(error)}\n${log.slice(-2000)}\n${plain().slice(-2000)}`, { cause: error }) }
   finally { await close() }
+})
+
+test("none hides both displays and leaves the queue dialog available", { timeout: 40_000 }, async (t) => {
+  t.after(await setDisplay("none"))
+  const id = await create()
+  await submit(id, "/queue:stop")
+  await submit(id, "/queue hidden prompt")
+  const { ui, plain, close } = await launchTui(id, 160)
+  try {
+    ui.stdin!.write("/queue:list ")
+    await wait(() => plain().includes("/queue:list") ? true : undefined, "list input")
+    assert.ok(!plain().includes("hidden prompt"))
+    ui.stdin!.write("\r")
+    await wait(() => plain().includes("1. hidden prompt") ? true : undefined, "queue dialog")
+  } finally { await close() }
 })
 
 test("the sidebar panel numbers entries, shows their timing and respects the plugin option", { timeout: 40_000 }, async () => {
@@ -494,12 +621,16 @@ test("the sidebar panel numbers entries, shows their timing and respects the plu
     for (const text of ["2 waiting · 1 scheduled · paused", "1. first entry", "2. ⏱ wait 30m delayed entry"])
       await wait(() => plain().includes(text) ? true : undefined, `sidebar text ${text}`)
     await wait(() => /3\. ⏱ \w+ \d+, [\d:]+\s[AP]M .*entry/.test(plain()) ? true : undefined, "sidebar due time")
+    assert.ok(!plain().includes("paused · first entry"))
   } catch (error) { throw new Error(`${error instanceof Error ? error.message : JSON.stringify(error)}\n${plain().slice(-2000)}`, { cause: error }) }
   finally { await close() }
 
-  assert.equal((await queue.snapshot({ sessionID: id })).sidebar, true)
   const disabled = join(root, "sidebar-disabled"); await mkdir(disabled)
-  await writeFile(join(disabled, "opencode.json"), JSON.stringify({ plugins: [{ package: join(root, "plugin"), options: { sidebar: { enabled: false } } }, join(root, "helper")] }))
+  await writeFile(join(disabled, "opencode.json"), JSON.stringify({ plugins: [{ package: plugin, options: { sidebar: { enabled: false } } }, join(root, "helper")] }))
   await waitForPlugins(disabled)
-  assert.equal((await client.rpc(QueueRpc).snapshot({ sessionID: id }, { location: { directory: disabled } })).sidebar, false)
+  assert.equal((await client.rpc(QueueRpc).summary({ sessionID: id }, { location: { directory: disabled } })).display, "none")
+  const native = join(root, "native-display"); await mkdir(native)
+  await writeFile(join(native, "opencode.json"), JSON.stringify({ plugins: [{ package: plugin, options: { display: "native" } }, join(root, "helper")] }))
+  await waitForPlugins(native)
+  assert.equal((await client.rpc(QueueRpc).summary({ sessionID: id }, { location: { directory: native } })).display, "native")
 })

@@ -16,19 +16,23 @@ Add the package to your OpenCode configuration and restart:
 
 OpenCode installs the latest package and loads its server and TUI entrypoints.
 
-## Sidebar
+## Queue display
 
-While a session has queued entries, or its queue is paused or failed, the session sidebar shows a Queue panel with the queue's status and entries. Entries have the same numbers as in `/queue:list`, so you can pass them to `/queue:edit` and `/queue:clear`. `⏱` marks a delay or due time, and `▸` marks the entry being sent, such as a running shell command. Click the title to collapse a list of more than two entries.
+Set `display` in the plugin options in `opencode.json` or override it in `~/.config/opencode/cli.json`. `/queue:list` works in all three modes.
 
-To disable the panel, set `sidebar.enabled` in the plugin options:
+- `sidebar` (default): show the Queue panel in the session sidebar.
+- `native`: show the counts and the current or next entry above the prompt. Click the preview to open the full queue.
+- `none`: hide both displays.
 
 ```json
 {
   "plugins": [
-    { "package": "opencode-queue", "options": { "sidebar": { "enabled": false } } }
+    { "package": "opencode-queue", "options": { "display": "native" } }
   ]
 }
 ```
+
+In both displays, `⏱` marks a delay or due time, and `▸` marks the entry being sent, such as a running shell command. The sidebar uses the same entry numbers as `/queue:list`, `/queue:edit` and `/queue:clear`. Click the title to collapse a list of more than two entries. The older `sidebar.enabled: false` option still hides the panel when `display` is omitted.
 
 ## Commands
 
@@ -53,6 +57,8 @@ Enter these in OpenCode's normal input:
 | `/queue:abort` | Cancel active work and pause replay, including a queued shell or pending model switch. |
 | `/queue:flush` | Release waiting entries up to the next carry or `/queue:after` entry. |
 | `/queue:apply_model` | Apply the selected model and variant to unsent entries, keeping their agents, files, and order. |
+
+Entries use the agent, model and variant selected when you submit them. If you queue something while a turn or queued shell command is running, that work keeps its own settings, and the prompt returns to them. In an idle session, your selection stays for your next message.
 
 ## Replay
 
