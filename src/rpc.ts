@@ -34,6 +34,12 @@ const SnapshotSchema = Schema.Struct({
 })
 const Empty = Schema.Struct({}).pipe(Schema.toStandardSchemaV1)
 const Session = Schema.Struct({ sessionID: Schema.String }).pipe(Schema.toStandardSchemaV1)
+const ListEntries = Schema.Array(Schema.Struct({ text: Schema.String, model: Schema.String, timing: Schema.String }))
+const QueueList = Schema.Struct({
+  state: Schema.Literals(["running", "paused", "suspended"]), error: Schema.optionalKey(Schema.String),
+  waiting: ListEntries, scheduled: ListEntries,
+})
+export type QueueList = typeof QueueList.Type
 export const QueueRpc = Rpc.define({
   id: "opencode-queue",
   methods: {
@@ -47,7 +53,7 @@ export const QueueRpc = Rpc.define({
     abort: { input: Session, output: Empty },
   },
   events: {
-    report: { schema: Schema.Struct({ sessionID: Schema.String, message: Schema.String, list: Schema.Boolean }).pipe(Schema.toStandardSchemaV1) },
+    report: { schema: Schema.Struct({ sessionID: Schema.String, message: Schema.String, list: Schema.Boolean, view: Schema.optionalKey(QueueList) }).pipe(Schema.toStandardSchemaV1) },
     changed: { schema: Session },
     carry: { schema: Schema.Struct({ sessionID: Schema.String, destination: Schema.String }).pipe(Schema.toStandardSchemaV1) },
   },

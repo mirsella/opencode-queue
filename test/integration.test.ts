@@ -492,10 +492,15 @@ for (const row of [true, false]) test(`native TUI queues privately and lists ent
     const preview = "1 waiting · paused · [queue-test:tui]"
     if (row) await wait(() => plain().includes(preview) ? true : undefined, "live queue preview")
     assert.ok(!plain().includes("1. [queue-test:tui]"))
+    await submit(id, "/queue:in 1h [queue-test:later]", B)
     ui.stdin!.write("/queue:list ")
     await wait(() => plain().includes("/queue:list") ? true : undefined, "native list command input")
     ui.stdin!.write("\r")
-    await wait(() => plain().includes("1. [queue-test:tui]") ? true : undefined, "native queue listing")
+    await wait(() => plain().includes("plan · queue-test/b (high)") ? true : undefined, "scheduled entry's saved selection")
+    assert.ok(plain().includes("Waiting · 1"))
+    assert.ok(plain().includes("1. [queue-test:tui]"))
+    assert.ok(plain().includes("Scheduled · 1"))
+    assert.ok(plain().includes("2. [queue-test:later]"))
     assert.equal(plain().includes(preview), row)
     assert.ok(!plain().includes("Ctrl+Q opens queue input"))
   } catch (error) { throw new Error(`${error instanceof Error ? error.message : JSON.stringify(error)}\n${log.slice(-2000)}\n${plain().slice(-2000)}`, { cause: error }) }

@@ -6,7 +6,9 @@ import { jsx } from "@opentui/solid/jsx-runtime"
 import { queueDisplay, summarize } from "./src/summary.js"
 import type { Snapshot } from "./src/types.js"
 import { formatDuration } from "./src/parser.js"
-import { QueueRpc } from "./src/rpc.js"
+import { useTerminalDimensions, type BoxProps, type ScrollBoxProps, type TextProps } from "@opentui/solid"
+import { QueueRpc, type QueueList } from "./src/rpc.js"
+
 
 function timing(delay?: number, dueAt?: number) {
   if (dueAt === undefined) return delay === undefined ? "" : `⏱ wait ${formatDuration(delay)} `
@@ -85,7 +87,11 @@ export default Plugin.define({
     const failed = (error: unknown) => ctx.ui.toast.show({ title: "Queue", message: error instanceof Error ? error.message : String(error), variant: "error" })
     const offReport = ctx.data.on("rpc.opencode-queue.report", ({ data }) => {
       if (current() !== data.sessionID) return
-      if (data.list) void ctx.ui.dialog.alert({ title: "Queue", message: data.message }).catch(failed)
+      const { view } = data
+      if (view) {
+        ctx.ui.dialog.show(() => queueList(ctx, view))
+        ctx.ui.dialog.set({ size: view.waiting.length || view.scheduled.length ? "large" : "medium", centered: true })
+      } else if (data.list) void ctx.ui.dialog.alert({ title: "Queue", message: data.message }).catch(failed)
       else ctx.ui.toast.show({ title: "Queue", message: data.message, variant: "info" })
     })
     const offCarry = ctx.data.on("rpc.opencode-queue.carry", async ({ data }) => {
@@ -127,3 +133,52 @@ export default Plugin.define({
     return () => { offReport(); offCarry(); offRow?.(); offSidebar?.() }
   },
 })
+
+
+function queueList(ctx: Plugin.Context, list: QueueList) {
+  const dimensions = useTerminalDimensions()
+  const theme = ctx.theme.surface("dialog")
+  const { base, muted, feedback } = theme.text
+  const close = ctx.ui.dialog.clear
+  const box = (props: BoxProps) => jsx("box", { ...props })
+  const text = (children: TextProps["children"], fg: TextProps["fg"] = base, props: TextProps = {}) =>
+    jsx("text", { children, fg, wrapMode: "word", ...props })
+  const count = list.waiting.length + list.scheduled.length
+  const section = (name: string, entries: QueueList["waiting"], offset: number) => entries.length ? [
+    text(jsx("b", { children: `${name} · ${entries.length}` }), theme.hue.accent[200]),
+    ...entries.map(({ text: prompt, timing, model }, index) => box({
+      flexDirection: "row",
+      children: [
+        text(`${String(offset + index + 1).padStart(String(count).length)}. `, muted, { flexShrink: 0 }),
+        box({ flexShrink: 1, minWidth: 0, children: [
+          text(prompt),
+          text(timing ? `⏱  ${timing} · ${model}` : model, muted),
+        ] }),
+      ],
+    })),
+  ] : []
+  return box({ paddingX: 3, paddingBottom: 1, gap: 1, children: [
+    box({ flexDirection: "row", gap: 2, children: [
+      text(jsx("b", { children: "Queue" })),
+      text(list.state, list.state === "running" ? feedback.success.base : feedback.warning.base, { flexGrow: 1 }),
+      text("esc", muted, { onMouseUp: close }),
+    ] }),
+    jsx("scrollbox", {
+      focused: true, contentOptions: { gap: 1, minHeight: 0 },
+      get maxHeight() { return Math.max(1, Math.min(dimensions().height - 8, Math.floor(dimensions().height * 0.65))) },
+      scrollbarOptions: { showArrows: false, trackOptions: { foregroundColor: theme.scrollbar.base, backgroundColor: theme.background.base } },
+      ref: (scroll) => ctx.keymap.layer(() => ({ mode: "modal", commands: [
+        { bind: "return", run: close },
+        { bind: "pageup", run: () => scroll.scrollBy(-1, "viewport") },
+        { bind: "pagedown", run: () => scroll.scrollBy(1, "viewport") },
+      ] })),
+      children: [
+        list.error && text(list.error, feedback.error.base),
+        ...section("Waiting", list.waiting, 0),
+        ...section("Scheduled", list.scheduled, list.waiting.length),
+        !count && text("The queue is empty.", muted),
+      ],
+    } satisfies ScrollBoxProps),
+    box({ alignItems: "flex-end", children: text(["close", jsx("span", { style: { fg: muted }, children: " enter" })], base, { onMouseUp: close }) }),
+  ] })
+}

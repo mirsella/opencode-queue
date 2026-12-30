@@ -14,8 +14,9 @@ const text = (entry: Entry | Scheduled) => entry.kind === "carry" ? "Fresh sessi
 export function summarize(snapshot: Snapshot) {
   const waiting = snapshot.items.filter((item) => !snapshot.sending.includes(item.id))
   const scheduled = snapshot.scheduled.length ? ` · ${snapshot.scheduled.length} scheduled` : ""
-  const state = snapshot.stopped ? "paused" : snapshot.gate === "interrupted" ? "suspended" : "running"
+  const state: "paused" | "running" | "suspended" = snapshot.stopped ? "paused" : snapshot.gate === "interrupted" ? "suspended" : "running"
   return {
+    state,
     status: `${waiting.length} waiting${scheduled} · ${state}`,
     sending: snapshot.items.filter((item) => snapshot.sending.includes(item.id)).map(text),
     entries: [
