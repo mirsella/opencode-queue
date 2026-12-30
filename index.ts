@@ -156,7 +156,7 @@ export default Plugin.define({
         for (const name of Object.keys(commands) as Command[]) editor.add({ name, description: commands[name], async execute({ sessionID, prompt }) {
           const session = await ctx.session.get({ sessionID })
           if (!session.agent || !session.model) throw new Error("Select an agent and model before using queue commands")
-          const { snapshot, list } = await engine.submit({ sessionID, requestID: randomUUID(),
+          const { snapshot, list, queuedID } = await engine.submit({ sessionID, requestID: randomUUID(),
             selection: { agent: session.agent, model: encodeModel(session.model) }, prompt: encodePrompt(offsetPrompt(prompt, name)) }, name)
           const { status, state, entries: items } = summarize(snapshot)
           const entries = list ? items.map(({ text, selection, delay, dueAt }) => {
@@ -170,7 +170,8 @@ export default Plugin.define({
             ...(snapshot.error ? { error: snapshot.error } : {}) } : undefined
           const message = [status, snapshot.error, ...entries.map(({ text, model, timing }, i) =>
             `${i + 1}. ${timing ? `⏱ ${timing} · ` : ""}${text} · ${model}`)].filter(Boolean).join("\n")
-          await registration.events.emit("report", { sessionID, message, list, ...(view ? { view } : {}) })
+          await registration.events.emit("report", { sessionID, message, list, ...(view ? { view } : {}),
+            ...(queuedID && !snapshot.busy && !snapshot.sending.length ? { queuedID } : {}) })
         } })
       })
       cleanups.push(() => command.dispose())

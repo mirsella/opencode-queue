@@ -1,3 +1,4 @@
+import type { ModelRef } from "@opencode/client"
 import { Plugin } from "@opencode/plugin/tui"
 import type { Context } from "@opencode/plugin/tui/context"
 import type { RpcClient } from "@opencode/client"
@@ -9,6 +10,7 @@ import { formatDuration } from "./src/parser.js"
 import { useTerminalDimensions, type BoxProps, type ScrollBoxProps, type TextProps } from "@opentui/solid"
 import { QueueRpc, type QueueList } from "./src/rpc.js"
 
+const sameModel = (a: ModelRef | undefined, b: ModelRef) => a?.providerID === b.providerID && a.id === b.id && (a.variant ?? "default") === (b.variant ?? "default")
 
 function timing(delay?: number, dueAt?: number) {
   if (dueAt === undefined) return delay === undefined ? "" : `⏱ wait ${formatDuration(delay)} `
@@ -85,8 +87,36 @@ export default Plugin.define({
     const rpc = ctx.client.rpc(QueueRpc)
     const current = () => { const route = ctx.ui.router.current(); return route.type === "session" ? route.sessionID : undefined }
     const failed = (error: unknown) => ctx.ui.toast.show({ title: "Queue", message: error instanceof Error ? error.message : String(error), variant: "error" })
+    // Idle sessions have no running checkpoint. Remember the selection before
+    // Enter, leaving submission (including files and mentions) to the composer.
+    let pending: { sessionID: string; previous: ModelRef; picked: ModelRef } | undefined
+    let revision = 0
+    ctx.keymap.layer(() => ({ priority: 2, commands: [{ bind: "return", run() {
+      revision++; pending = undefined
+      const sessionID = current()
+      if (!sessionID || ctx.data.session.status(sessionID) !== "idle") return false
+      const previous = ctx.data.session.get(sessionID)?.model, draft = ctx.ui.model.current()
+      if (previous && draft) {
+        const picked = { providerID: draft.providerID, id: draft.modelID, variant: draft.variant }
+        if (!sameModel(previous, picked) && /^\/(?:q|queue)(?:[:\s]|$)/.test(ctx.renderer.currentFocusedEditor?.plainText.trimStart() ?? ""))
+          pending = { sessionID, previous: { ...previous }, picked }
+      }
+      return false
+    } }] }))
+    async function restore(queuedID: string, { sessionID, previous, picked }: NonNullable<typeof pending>) {
+      const submitted = revision
+      const [queue, session] = await Promise.all([
+        rpc.snapshot({ sessionID }, { location: ctx.location ?? ctx.data.location.default() }),
+        ctx.client.session.get({ sessionID }),
+      ])
+      if (submitted !== revision || current() !== sessionID || queue.busy || queue.sending.length || !sameModel(session.model, picked)) return
+      const entry = [...queue.items, ...queue.scheduled].find((item) => item.id === queuedID)
+      if (sameModel(entry?.selection?.model, picked)) await ctx.client.session.switchModel({ sessionID, model: previous })
+    }
     const offReport = ctx.data.on("rpc.opencode-queue.report", ({ data }) => {
       if (current() !== data.sessionID) return
+      if (data.queuedID && pending && pending.sessionID === data.sessionID) void restore(data.queuedID, pending).catch(failed)
+      pending = undefined
       const { view } = data
       if (view) {
         ctx.ui.dialog.show(() => queueList(ctx, view))

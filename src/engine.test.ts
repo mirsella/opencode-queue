@@ -205,6 +205,7 @@ test("native list feedback follows parsed commands and treats attachment-only in
     for (const attachments of [{ files: [{ uri: "file:///image.png" }] }, { agents: [{ name: "build" }] }, { skills: [{ id: "review" }] }]) {
       const result = await f.engine.submit(f.input("", A, { prompt: { text: "", ...attachments } }), "queue")
       assert.equal(result.list, false)
+      assert.equal(result.queuedID, result.snapshot.items.at(-1)?.id)
     }
     assert.equal((await f.engine.snapshot("one")).items.length, 3)
     assert.equal(f.sent.length, 0)
@@ -932,13 +933,50 @@ test("a failed carry cancellation rollback keeps the destination and its saved e
   await f.engine.dispose()
 })
 
+test("RPC submissions, controls and stale native selections leave the session alone", async () => {
+  const f = fixture()
+  try {
+    await f.engine.observe("one", "started")
+    await f.engine.checkpoint("one", A)
+    const session = f.sessions.get("one")!
+    session.selection = B
+    await f.submit("/queue via RPC", B)
+    await f.engine.submit(f.input("", B), "queue:apply_model")
+    session.selection = { ...B, model: { ...B.model, variant: "default" } }
+    await f.engine.submit(f.input("earlier choice", B), "q")
+    assert.deepEqual(f.actions, [])
+    assert.deepEqual((await f.engine.snapshot("one")).items.map((item) => item.selection), [B, B])
+  } finally { await f.engine.dispose() }
+})
+
+test("queueing a variant during a native handoff preserves both selections", async () => {
+  const f = fixture()
+  try {
+    await f.engine.observe("one", "started")
+    await f.engine.checkpoint("one", A)
+    const session = f.sessions.get("one")!
+    session.selection = B
+    await f.engine.submit(f.input("now", B), "queue:now")
+    await f.wait((snapshot) => snapshot.handoff)
+    const later = { ...A, model: { ...A.model, variant: "high" } }
+    session.selection = later
+    await f.engine.submit(f.input("1h later", later), "queue:in")
+    assert.deepEqual(session.selection, A)
+    assert.deepEqual((await f.engine.snapshot("one")).scheduled[0]?.selection, later)
+    await f.engine.checkpoint("one", A)
+    await f.engine.settled()
+    assert.deepEqual(session.selection, B)
+    assert.deepEqual(f.sent.map(({ item }) => item.prompt.text), ["now"])
+  } finally { await f.engine.dispose() }
+})
+
 test("native selection changes still hand off from the running model at a checkpoint", async () => {
   const f = fixture()
   try {
     await f.engine.observe("one", "started")
     await f.engine.checkpoint("one", A)
     f.sessions.get("one")!.selection = structuredClone(B)
-    await f.submit("/queue:now changed", B)
+    await f.engine.submit(f.input("changed", B), "queue:now")
     await f.wait((snapshot) => snapshot.handoff)
     assert.equal(f.sent.length, 0)
     await f.engine.checkpoint("one", A)

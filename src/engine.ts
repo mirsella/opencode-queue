@@ -88,7 +88,7 @@ export class QueueEngine {
       sending: state.flight ? [state.flight.id] : [], handoff: !!state.handoff, ...(state.error ? { error: state.error } : {}) }
   }
 
-  submit(input: Input, command?: Command): Promise<{ snapshot: Snapshot; list: boolean }> {
+  submit(input: Input, command?: Command): Promise<{ snapshot: Snapshot; list: boolean; queuedID?: string }> {
     // Serialize arrival order, including model/command lookups. Stop and abort revoke
     // an in-flight authorization immediately, before its disk write queues.
     const op = parse(input.prompt, command)
@@ -98,8 +98,8 @@ export class QueueEngine {
       if (op.control === "queue:abort" || state.flight?.kind !== "shell") state.controller?.abort()
     }
     const operation = (this.inputs.get(input.sessionID) ?? Promise.resolve()).then(async () => {
-      await this.submitInner(input, op)
-      return { snapshot: await this.snapshot(input.sessionID), list: "control" in op && op.control === "queue:list" }
+      const queuedID = await this.submitInner(input, op, command !== undefined)
+      return { snapshot: await this.snapshot(input.sessionID), list: "control" in op && op.control === "queue:list", queuedID }
     })
     const tail = operation.catch(() => {})
     this.inputs.set(input.sessionID, tail)
@@ -107,7 +107,7 @@ export class QueueEngine {
     return operation
   }
 
-  private async submitInner(input: Input, op: Parsed): Promise<void> {
+  private async submitInner(input: Input, op: Parsed, native: boolean): Promise<string | undefined> {
     if (this.closed) throw new Error("Queue service is disposed")
     const id = input.sessionID
     const state = this.state(id)
@@ -169,6 +169,13 @@ export class QueueEngine {
     const { front, delivery, ...queued } = parsed
     const entry = { ...queued, id: messageID(input.requestID), selection: structuredClone(input.selection) }
     if (schedule && entry.kind === "carry") throw new Error("Fresh-session boundaries cannot be scheduled")
+    const queuedID = native && (schedule || delivery === "queue") ? entry.id : undefined
+    // The composer commits its picker selection before running a slash command.
+    // Put the running turn back on its own selection before its next tool continuation.
+    const active = state.executionSelection
+    if (queuedID && state.busy && active && equal(session.selection, input.selection) && !equal(active, input.selection)) {
+      await this.host.select(id, active)
+    }
     // Clock-derived deadlines are excluded so retries have the same receipt.
     const fingerprint = createHash("sha256").update(JSON.stringify(schedule
       ? { entry, control: schedule.control, schedule: schedule.control === "queue:at" ? schedule.minute : schedule.delay }
@@ -193,7 +200,7 @@ export class QueueEngine {
     if (schedule && schedule.control !== "queue:after") {
       if (fresh) { this.arm(id); this.kick(id) }
       this.changed(id)
-      return
+      return queuedID
     }
     if (fresh) {
       const saved = this.store.sessions[id]!
@@ -203,6 +210,7 @@ export class QueueEngine {
       if (!state.busy && session.outcome === "interrupted" && saved.items.length > 1 && (schedule || delivery !== "now")) state.gate = "interrupted"
     }
     this.changed(id); this.kick(id)
+    return queuedID
   }
 
   private receipt(saved: Saved, requestID: string, fingerprint: string, pending: Set<string>): boolean {
@@ -272,7 +280,7 @@ export class QueueEngine {
       state.gate = "waiting"; state.interrupting = false; state.error = undefined; state.finish = undefined
       state.startedSequence = sequence
     } else {
-      if (event !== "rejected") state.busy = false
+      if (event !== "rejected") { state.busy = false; state.executionSelection = undefined }
       if (event === "interrupted" && state.interrupting) {
         // This interruption is part of our selection handoff, not a user stop.
       } else if (event === "succeeded") {
@@ -356,7 +364,7 @@ export class QueueEngine {
     // A reloaded server plugin may have missed the execution-started event.
     // Verify idle before changing settings rather than assuming it is idle.
     if (!state.busy && !await this.idle(id, state)) return false
-    const current = await this.host.get(id)
+    let current = await this.host.get(id)
     if (!this.authorized(state, generation)) return false
     // The native model picker may already have changed session settings while
     // the running execution still uses its previous selection.
@@ -373,6 +381,9 @@ export class QueueEngine {
       this.cancelHandoff(state)
       if (!this.authorized(state, generation)) return false
       state.busy = false
+      // Another submission may have restored the old selection during the handoff.
+      current = await this.host.get(id)
+      if (!this.authorized(state, generation)) return false
     }
     if (!equal(current.selection, item.selection)) await this.host.select(id, item.selection)
     return this.authorized(state, generation)

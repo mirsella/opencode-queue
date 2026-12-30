@@ -53,7 +53,8 @@ export const QueueRpc = Rpc.define({
     abort: { input: Session, output: Empty },
   },
   events: {
-    report: { schema: Schema.Struct({ sessionID: Schema.String, message: Schema.String, list: Schema.Boolean, view: Schema.optionalKey(QueueList) }).pipe(Schema.toStandardSchemaV1) },
+    report: { schema: Schema.Struct({ sessionID: Schema.String, message: Schema.String, list: Schema.Boolean,
+      view: Schema.optionalKey(QueueList), queuedID: Schema.optionalKey(Schema.String) }).pipe(Schema.toStandardSchemaV1) },
     changed: { schema: Session },
     carry: { schema: Schema.Struct({ sessionID: Schema.String, destination: Schema.String }).pipe(Schema.toStandardSchemaV1) },
   },

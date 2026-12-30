@@ -169,6 +169,46 @@ test("v2 loads both plugins and privately replays saved model/agent/variant afte
   assert.ok(events.slice(start).some((event) => event.type === "session.execution.succeeded"))
 })
 
+test("native queue selection leaves a running tool and its continuation alone until replay", { timeout: 30_000 }, async () => {
+  const sessionID = await create(), start = events.length
+  await client.session.prompt({ sessionID, text: "[queue-test:ongoing]" })
+  const first = await request("ongoing")
+  assert.equal(first.model, "a"); assert.equal(first.variant, "xhigh")
+  const tool = first.body.tools.find((tool: any) => tool.function.name.includes("queue_test_checkpoint"))
+  assert.ok(tool)
+  reply(first, tool.function.name)
+  const gates = client.rpc(TestRpc), options = { location: { directory } }
+  await gates.wait({}, options)
+  const next = requests.length
+  try {
+    // Enter in the native composer commits the picker selection before dispatching the slash command.
+    await client.session.switchAgent({ sessionID, agent: B.agent })
+    await client.session.switchModel({ sessionID, model: B.model })
+    await client.session.command({ sessionID, name: "queue", text: "[queue-test:queued]" })
+    const saved = await queue.snapshot({ sessionID })
+    assert.equal(saved.items.length, 1)
+    assert.deepEqual(saved.items[0]?.selection, B)
+    assert.equal(saved.busy, true)
+    assert.equal(saved.handoff, false)
+    assert.equal(requests.length, next)
+    const { agent, model } = await client.session.get({ sessionID })
+    assert.deepEqual({ agent, model }, A)
+  } finally { await gates.release({}, options) }
+  const continuation = await request("ongoing", next)
+  assert.equal(continuation.model, "a"); assert.equal(continuation.variant, "xhigh")
+  assert.ok(JSON.stringify(continuation.body).includes("checkpoint released"))
+  assert.ok(!JSON.stringify(continuation.body).includes("queue-test:queued"))
+  reply(continuation)
+  const queued = await request("queued")
+  assert.equal(queued.model, "b"); assert.equal(queued.variant, "high")
+  const executions = () => events.slice(start).filter((event) => "sessionID" in event.data && event.data.sessionID === sessionID &&
+    event.type.startsWith("session.execution.")).map((event) => event.type)
+  reply(queued)
+  await wait(() => executions().filter((type) => type === "session.execution.succeeded")[1], "both turns to finish")
+  assert.deepEqual(executions(),
+    ["session.execution.started", "session.execution.succeeded", "session.execution.started", "session.execution.succeeded"])
+})
+
 test("native scheduling commands expose due times and release delayed prompts", { timeout: 30_000 }, async () => {
   const id = await create()
   await client.session.command({ sessionID: id, name: "queue:in", text: "2s [queue-test:scheduled]" })
@@ -480,6 +520,9 @@ for (const row of [true, false]) test(`native TUI queues privately and lists ent
     await wait(() => plain().includes("/queue:stop") ? true : undefined, "native pause command input")
     ui.stdin!.write("\r")
     await snapshot((value) => value.stopped)
+    const start = events.length
+    ui.stdin!.write("\x14") // Ctrl+T selects xhigh for the queued entry.
+    await wait(() => plain().includes("xhigh") ? true : undefined, "picked variant")
     ui.stdin!.write("/queue [queue-test:tui]")
     await wait(() => plain().includes("[queue-test:tui]") ? true : undefined, "native queue command input")
     ui.stdin!.write("\r")
@@ -487,7 +530,9 @@ for (const row of [true, false]) test(`native TUI queues privately and lists ent
     const saved = await queue.snapshot({ sessionID: id })
     assert.equal(saved.items[0]?.prompt.text, "[queue-test:tui]")
     assert.equal(saved.items[0]?.selection?.model.id, "a")
-    assert.equal(saved.items[0]?.selection?.model.variant, "default")
+    assert.equal(saved.items[0]?.selection?.model.variant, "xhigh")
+    await wait(() => events.slice(start).find((event) => event.type === "session.model.selected" &&
+      event.data.sessionID === id && event.data.previous?.variant === "xhigh" && event.data.model.variant === "default"), "restored variant")
     assert.ok(!JSON.stringify(await client.session.context({ sessionID: id })).includes("queue-test:tui"))
     const preview = "1 waiting · paused · [queue-test:tui]"
     if (row) await wait(() => plain().includes(preview) ? true : undefined, "live queue preview")
@@ -501,6 +546,7 @@ for (const row of [true, false]) test(`native TUI queues privately and lists ent
     assert.ok(plain().includes("1. [queue-test:tui]"))
     assert.ok(plain().includes("Scheduled · 1"))
     assert.ok(plain().includes("2. [queue-test:later]"))
+    assert.equal((await client.session.get({ sessionID: id })).model?.variant, "default")
     assert.equal(plain().includes(preview), row)
     assert.ok(!plain().includes("Ctrl+Q opens queue input"))
   } catch (error) { throw new Error(`${error instanceof Error ? error.message : JSON.stringify(error)}\n${log.slice(-2000)}\n${plain().slice(-2000)}`, { cause: error }) }
