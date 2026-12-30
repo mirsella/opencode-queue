@@ -137,6 +137,7 @@ export default Plugin.define({
       const registration = await ctx.rpc.register(QueueRpc, {
         display: async () => ({ display }),
         snapshot: async ({ sessionID }) => ({ ...await engine.snapshot(sessionID), sidebar: display === "sidebar" }),
+        summary: ({ sessionID, queuedID, sidebar }) => engine.summary(sessionID, queuedID, sidebar),
         async submit(input, context) {
           try { return (await engine.submit(input)).snapshot }
           catch (error) { return context.error("queue.invalid", error instanceof Error ? error.message : String(error), {}) }
@@ -150,6 +151,8 @@ export default Plugin.define({
       }
       service.listeners.add(emit)
       cleanups.push(() => { service.listeners.delete(emit) })
+      const prompt = await ctx.session.hook("prompt", ({ sessionID }) => engine.prompted(sessionID))
+      cleanups.push(() => prompt.dispose())
       const checkpoint = await ctx.session.hook("context", ({ sessionID, agent, model }) => engine.checkpoint(sessionID, { agent, model }))
       cleanups.push(() => checkpoint.dispose())
       const command = await ctx.command.transform((editor) => {

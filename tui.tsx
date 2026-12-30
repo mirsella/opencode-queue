@@ -4,11 +4,11 @@ import type { Context } from "@opencode/plugin/tui/context"
 import type { RpcClient } from "@opencode/client"
 import { createEffect, createMemo, createSignal, onCleanup } from "solid-js"
 import { jsx } from "@opentui/solid/jsx-runtime"
-import { queueDisplay, summarize } from "./src/summary.js"
-import type { Snapshot } from "./src/types.js"
+import { queueDisplay } from "./src/summary.js"
 import { formatDuration } from "./src/parser.js"
 import { useTerminalDimensions, type BoxProps, type ScrollBoxProps, type TextProps } from "@opentui/solid"
 import { QueueRpc, type QueueList } from "./src/rpc.js"
+import type { Selection } from "./src/types.js"
 
 const sameModel = (a: ModelRef | undefined, b: ModelRef) => a?.providerID === b.providerID && a.id === b.id && (a.variant ?? "default") === (b.variant ?? "default")
 
@@ -22,7 +22,7 @@ function timing(delay?: number, dueAt?: number) {
 function QueueSidebar(props: { context: Context; rpc: RpcClient<typeof QueueRpc>; sessionID: string; enabled: () => boolean }) {
   const theme = props.context.theme
   const [view, updateView] = props.context.storage.store("view", { initial: { open: true } })
-  const [snapshot, setSnapshot] = createSignal<Snapshot>()
+  const [snapshot, setSnapshot] = createSignal<Awaited<ReturnType<typeof props.rpc.summary>>["sidebar"]>()
   let attempt = 0
 
   const refresh = async () => {
@@ -30,8 +30,8 @@ function QueueSidebar(props: { context: Context; rpc: RpcClient<typeof QueueRpc>
     if (!props.enabled()) { setSnapshot(undefined); return }
     const location = props.context.data.session.get(sessionID)?.location ?? props.context.location ?? props.context.data.location.default()
     try {
-      const next = await props.rpc.snapshot({ sessionID }, { location })
-      if (current === attempt) setSnapshot(next as Snapshot)
+      const next = await props.rpc.summary({ sessionID, sidebar: true }, { location })
+      if (current === attempt) setSnapshot(next.sidebar)
     } catch (error) { console.error("[opencode-queue] Sidebar refresh failed", error) }
   }
 
@@ -46,8 +46,7 @@ function QueueSidebar(props: { context: Context; rpc: RpcClient<typeof QueueRpc>
   const panel = createMemo(() => {
     const current = snapshot()
     if (!current) return
-    if (!(current.items.length || current.scheduled.length || current.stopped || current.error)) return
-    const { status, sending, entries } = summarize(current)
+    const { status, sending, entries } = current
     return { status, error: current.error, rows: [
       ...sending.map((text) => ({ label: "▸ ", text })),
       ...entries.map(({ text, delay, dueAt }, i) => ({ label: `${i + 1}. ${timing(delay, dueAt)}`, text })),
@@ -87,36 +86,63 @@ export default Plugin.define({
     const rpc = ctx.client.rpc(QueueRpc)
     const current = () => { const route = ctx.ui.router.current(); return route.type === "session" ? route.sessionID : undefined }
     const failed = (error: unknown) => ctx.ui.toast.show({ title: "Queue", message: error instanceof Error ? error.message : String(error), variant: "error" })
-    // Idle sessions have no running checkpoint. Remember the selection before
-    // Enter, leaving submission (including files and mentions) to the composer.
-    let pending: { sessionID: string; previous: ModelRef; picked: ModelRef } | undefined
+    // Idle sessions have no checkpoint. Remember the selection and let the
+    // native composer submit the command, including its files and mentions.
+    const draftModel = () => {
+      const draft = ctx.ui.model.current()
+      return draft && { providerID: draft.providerID, id: draft.modelID, variant: draft.variant }
+    }
+    let pending: { sessionID: string; previous: Selection; picked: ModelRef; queuedID?: string } | undefined
     let revision = 0
-    ctx.keymap.layer(() => ({ priority: 2, commands: [{ bind: "return", run() {
+    function remember(): false {
       revision++; pending = undefined
       const sessionID = current()
       if (!sessionID || ctx.data.session.status(sessionID) !== "idle") return false
-      const previous = ctx.data.session.get(sessionID)?.model, draft = ctx.ui.model.current()
-      if (previous && draft) {
-        const picked = { providerID: draft.providerID, id: draft.modelID, variant: draft.variant }
-        if (!sameModel(previous, picked) && /^\/(?:q|queue)(?:[:\s]|$)/.test(ctx.renderer.currentFocusedEditor?.plainText.trimStart() ?? ""))
-          pending = { sessionID, previous: { ...previous }, picked }
-      }
+      if (!/^\/(?:q|queue)(?:[:\s]|$)/.test(ctx.renderer.currentFocusedEditor?.plainText.trimStart() ?? "")) return false
+      const session = ctx.data.session.get(sessionID), picked = draftModel()
+      if (session?.agent && session.model && picked) pending = { sessionID, previous: { agent: session.agent, model: { ...session.model } }, picked }
       return false
-    } }] }))
+    }
+    // Registering a layer can itself invalidate the shortcut list. Rebuild only
+    // when the composer's bindings actually change.
+    const shortcuts = createMemo(() => [...new Set(["input.submit", "prompt.submit", "prompt.queue"].flatMap((id) => ctx.keymap.shortcuts(id)))],
+      [] as string[], { equals: (a, b) => a.length === b.length && a.every((key, i) => key === b[i]) })
+    ctx.keymap.layer(() => ({ priority: 2, commands: shortcuts().map((key) => ({ bind: key.replace(/\benter\b/g, "return"), run: remember })) }))
     async function restore(queuedID: string, { sessionID, previous, picked }: NonNullable<typeof pending>) {
       const submitted = revision
-      const [queue, session] = await Promise.all([
-        rpc.snapshot({ sessionID }, { location: ctx.location ?? ctx.data.location.default() }),
+      const [{ idleSelection }, session] = await Promise.all([
+        rpc.summary({ sessionID, queuedID }, { location: ctx.data.session.get(sessionID)?.location ?? ctx.location ?? ctx.data.location.default() }),
         ctx.client.session.get({ sessionID }),
       ])
-      if (submitted !== revision || current() !== sessionID || queue.busy || queue.sending.length || !sameModel(session.model, picked)) return
-      const entry = [...queue.items, ...queue.scheduled].find((item) => item.id === queuedID)
-      if (sameModel(entry?.selection?.model, picked)) await ctx.client.session.switchModel({ sessionID, model: previous })
+      if (submitted !== revision || current() !== sessionID || !idleSelection || session.agent !== idleSelection.agent ||
+          !sameModel(session.model, picked) || !sameModel(idleSelection.model, picked)) return
+      if (session.agent !== previous.agent) {
+        await ctx.client.session.switchAgent({ sessionID, agent: previous.agent })
+        if (submitted !== revision || current() !== sessionID) return
+      } else {
+        if (sameModel(previous.model, picked)) return
+        // The composer caches variants per agent. A quick agent switch can
+        // save the queued variant before the session update arrives.
+        if (previous.model.providerID === picked.providerID && previous.model.id === picked.id && sameModel(draftModel(), picked))
+          ctx.ui.model.variant.set(previous.model.variant === "default" ? undefined : previous.model.variant)
+      }
+      await ctx.client.session.switchModel({ sessionID, model: previous.model })
     }
+    // The report and the composer's model update travel independently. Let
+    // the picker apply its submission before resetting its cached variant.
+    function restoreWhenReady(sessionID: string) {
+      if (pending?.sessionID !== sessionID || !pending.queuedID || current() !== sessionID) return
+      if (!sameModel(ctx.data.session.get(sessionID)?.model, pending.picked)) return
+      void restore(pending.queuedID, pending).catch(failed)
+      pending = undefined
+    }
+    const offModel = ctx.data.on("session.model.selected", ({ data }) => restoreWhenReady(data.sessionID))
     const offReport = ctx.data.on("rpc.opencode-queue.report", ({ data }) => {
       if (current() !== data.sessionID) return
-      if (data.queuedID && pending && pending.sessionID === data.sessionID) void restore(data.queuedID, pending).catch(failed)
-      pending = undefined
+      if (data.queuedID && pending && pending.sessionID === data.sessionID) {
+        pending.queuedID = data.queuedID
+        restoreWhenReady(data.sessionID)
+      } else pending = undefined
       const { view } = data
       if (view) {
         ctx.ui.dialog.show(() => queueList(ctx, view))
@@ -160,7 +186,7 @@ export default Plugin.define({
     const offRow = override && override !== "native" ? undefined : await import("./src/row.ts")
       .then(({ registerRow }) => registerRow(ctx, rpc, failed, () => display() === "native"))
       .catch(() => undefined)
-    return () => { offReport(); offCarry(); offRow?.(); offSidebar?.() }
+    return () => { offReport(); offModel(); offCarry(); offRow?.(); offSidebar?.() }
   },
 })
 

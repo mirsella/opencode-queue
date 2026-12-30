@@ -7,17 +7,13 @@ import type { QueueRpc } from "./rpc.js"
 
 type Queue = RpcClient<typeof QueueRpc>
 
-function queuePreview(snapshot: Awaited<ReturnType<Queue["snapshot"]>>) {
-  const waiting = snapshot.items.filter((item) => !snapshot.sending.includes(item.id))
-  const { scheduled, stopped, gate } = snapshot
-  if (!waiting.length && !scheduled.length) return
-  const next = waiting[0] ?? scheduled.reduce((a, b) => a.dueAt <= b.dueAt ? a : b)
+function queuePreview({ waiting, scheduled, stopped, gate, text }: Awaited<ReturnType<Queue["summary"]>>) {
+  if (!waiting && !scheduled) return
   const status = [
-    waiting.length && `${waiting.length} waiting`,
-    scheduled.length && `${scheduled.length} scheduled`,
+    waiting && `${waiting} waiting`,
+    scheduled && `${scheduled} scheduled`,
     stopped ? "paused" : gate === "interrupted" && "suspended",
   ].filter(Boolean).join(" · ")
-  const text = next.kind === "carry" ? "Fresh session" : next.prompt.text.replace(/\s+/g, " ") || "[attachments]"
   return { status, text }
 }
 
@@ -32,16 +28,19 @@ export function registerRow(ctx: Plugin.Context, rpc: Queue, failed: (error: unk
         setRow(undefined)
         if (!sessionID || !enabled()) return
         const location = ctx.data.session.get(sessionID)?.location ?? ctx.location ?? ctx.data.location.default()
-        let revision = 0
+        let revision = 0, timer: ReturnType<typeof setTimeout> | undefined
         async function refresh() {
           const current = ++revision
           try {
-            const snapshot = await rpc.snapshot({ sessionID }, { location })
-            if (current === revision) setRow(queuePreview(snapshot))
+            const summary = await rpc.summary({ sessionID }, { location })
+            if (current === revision) setRow(queuePreview(summary))
           } catch { if (current === revision) setRow(undefined) }
         }
-        onCleanup(() => { revision++ })
-        onCleanup(ctx.data.on("rpc.opencode-queue.changed", ({ data }) => { if (data.sessionID === sessionID) void refresh() }))
+        onCleanup(() => { revision++; clearTimeout(timer) })
+        onCleanup(ctx.data.on("rpc.opencode-queue.changed", ({ data }) => {
+          if (data.sessionID !== sessionID || timer) return
+          timer = setTimeout(() => { timer = undefined; void refresh() }, 25)
+        }))
         onCleanup(ctx.data.on("server.connected", refresh))
         onCleanup(ctx.data.on("plugin.updated", refresh))
         void refresh()

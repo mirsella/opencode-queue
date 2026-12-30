@@ -11,7 +11,7 @@ const text = (entry: Entry | Scheduled) => entry.kind === "carry" ? "Fresh sessi
 // Shared by /queue:list and the sidebar. `entries` is in the order that
 // /queue:edit and /queue:clear number them. An entry being sent stays in
 // `items` until it finishes but can no longer be edited, so it has no number.
-export function summarize(snapshot: Snapshot) {
+export function summarize(snapshot: Pick<Snapshot, "items" | "sending" | "scheduled" | "stopped" | "gate">) {
   const waiting = snapshot.items.filter((item) => !snapshot.sending.includes(item.id))
   const scheduled = snapshot.scheduled.length ? ` · ${snapshot.scheduled.length} scheduled` : ""
   const state: "paused" | "running" | "suspended" = snapshot.stopped ? "paused" : snapshot.gate === "interrupted" ? "suspended" : "running"

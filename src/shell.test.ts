@@ -7,7 +7,7 @@ import { dataDirectory } from "./storage.js"
 
 let root: string
 const previousDataHome = process.env.XDG_DATA_HOME
-const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'"
+const quote = (value: string) => process.platform === "win32" ? `"${value}"` : "'" + value.replaceAll("'", "'\\''") + "'"
 const command = (script: string) => `${quote(process.execPath)} -e ${quote(script)}`
 const output = (id: string) => join(dataDirectory(), "output", `${id}.log`)
 
@@ -47,21 +47,20 @@ test("log write failures terminate the shell and report the disk error", { timeo
   await assert.rejects(shell(command("setInterval(() => process.stdout.write('x'.repeat(65536)), 1)"), root, "full", new AbortController().signal), { code: "ENOSPC" })
 })
 
-test("cancelling a running shell drains its log and closes the process", { timeout: 5_000 }, async () => {
+test("cancellation drains the log and kills descendants even if the shell exits first", { timeout: 10_000 }, async () => {
   const controller = new AbortController(), watcher = new AbortController()
-  await mkdir(join(dataDirectory(), "output"), { recursive: true })
   const ready = (async () => {
-    for await (const event of watch(join(dataDirectory(), "output"), { signal: watcher.signal })) {
-      if (event.filename === "cancel.log" && (await readFile(output("cancel"), "utf8")).includes("ready")) return
-    }
+    for await (const event of watch(root, { signal: watcher.signal })) if (event.filename === "ready") return
   })()
-  const running = shell(command("console.log('ready'); setInterval(() => {}, 1000)"), root, "cancel", controller.signal)
+  // Keep the shell wrapper around the command. The child outlives SIGTERM on POSIX.
+  const script = "process.on('SIGTERM', () => {}); process.stdout.write('ready', () => require('fs').writeFileSync('ready', '')); setTimeout(() => console.log('survived'), 5000)"
+  const running = shell(`${command(script)} && echo done`, root, "cancel", controller.signal)
   try {
-    await ready
+    await Promise.race([ready, running.then((result) => assert.fail(result.text))])
     controller.abort()
     const result = await running
     assert.equal(result.exit, null)
-    assert.match(result.text, /ready/)
+    assert.equal(await readFile(output("cancel"), "utf8"), "ready")
     assert.match(result.text, /Command cancelled$/)
   } finally {
     controller.abort(); watcher.abort()
