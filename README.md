@@ -21,7 +21,7 @@ OpenCode installs the latest package and loads its server and TUI entrypoints.
 Set `display` in the plugin options in `opencode.json` or override it in `~/.config/opencode/cli.json`. `/queue:list` works in all three modes.
 
 - `sidebar` (default): show the Queue panel in the session sidebar.
-- `native`: show the next entry and counts above the prompt. Click the preview to open the full queue.
+- `native`: show the counts and the current or next entry above the prompt. Click the preview to open the full queue.
 - `none`: hide both displays.
 
 ```json
@@ -32,7 +32,7 @@ Set `display` in the plugin options in `opencode.json` or override it in `~/.con
 }
 ```
 
-The sidebar uses the same entry numbers as `/queue:list`, `/queue:edit` and `/queue:clear`. `⏱` marks a delay or due time, and `▸` marks the entry being sent. Click the title to collapse a list of more than two entries. The older `sidebar.enabled: false` option still hides the panel when `display` is omitted.
+In both displays, `⏱` marks a delay or due time, and `▸` marks the entry being sent, such as a running shell command. The sidebar uses the same entry numbers as `/queue:list`, `/queue:edit` and `/queue:clear`. Click the title to collapse a list of more than two entries. The older `sidebar.enabled: false` option still hides the panel when `display` is omitted.
 
 ## Commands
 
@@ -57,6 +57,8 @@ Enter these in OpenCode's normal input:
 | `/queue:abort` | Cancel active work and pause replay, including a queued shell or pending model switch. |
 | `/queue:flush` | Release waiting entries up to the next carry or `/queue:after` entry. |
 | `/queue:apply_model` | Apply the selected model and variant to unsent entries, keeping their agents, files, and order. |
+
+Entries use the agent, model and variant selected when you submit them. If a turn or queued shell command is running, it keeps its own settings, and the prompt returns to them. In an idle session, your selection stays for your next message.
 
 ## Replay
 

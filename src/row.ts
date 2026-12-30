@@ -1,50 +1,24 @@
-import type { RpcClient } from "@opencode/client"
 import type { Plugin } from "@opencode/plugin/tui"
 import type { BoxProps, TextProps } from "@opentui/solid"
 import { jsx } from "@opentui/solid/jsx-runtime"
-import { createEffect, createSignal, onCleanup } from "solid-js"
-import type { QueueRpc } from "./rpc.js"
+import { createMemo, createSignal } from "solid-js"
+import type { QueueSummary } from "./rpc.js"
+import { timing } from "./summary.js"
 
-type Queue = RpcClient<typeof QueueRpc>
-
-function queuePreview({ waiting, scheduled, stopped, gate, text }: Awaited<ReturnType<Queue["summary"]>>) {
-  if (!waiting && !scheduled) return
-  const status = [
-    waiting && `${waiting} waiting`,
-    scheduled && `${scheduled} scheduled`,
-    stopped ? "paused" : gate === "interrupted" && "suspended",
-  ].filter(Boolean).join(" · ")
-  return { status, text }
+function preview({ waiting, scheduled, state, error, sending, entries }: QueueSummary) {
+  const next = waiting ? entries[0] : entries.toSorted((a, b) => a.dueAt! - b.dueAt!)[0]
+  const text = sending.length ? `▸ ${sending[0]}` : next && timing(next) + next.text
+  if (!text) return
+  const status = [waiting && `${waiting} waiting`, scheduled && `${scheduled} scheduled`, state !== "running" && state].filter(Boolean).join(" · ")
+  return { status, text, error }
 }
 
-export function registerRow(ctx: Plugin.Context, rpc: Queue, failed: (error: unknown) => void, enabled: () => boolean) {
+export function registerRow(ctx: Plugin.Context, summary: () => QueueSummary | undefined, failed: (error: unknown) => void) {
   return ctx.ui.slot({
     append: "session.composer.top",
     render(props) {
-      const [row, setRow] = createSignal<ReturnType<typeof queuePreview>>()
+      const row = createMemo(() => { const current = summary(); return current && preview(current) })
       const [hover, setHover] = createSignal(false)
-      createEffect(() => {
-        const sessionID = props.sessionID
-        setRow(undefined)
-        if (!sessionID || !enabled()) return
-        const location = ctx.data.session.get(sessionID)?.location ?? ctx.location ?? ctx.data.location.default()
-        let revision = 0, timer: ReturnType<typeof setTimeout> | undefined
-        async function refresh() {
-          const current = ++revision
-          try {
-            const summary = await rpc.summary({ sessionID }, { location })
-            if (current === revision) setRow(queuePreview(summary))
-          } catch { if (current === revision) setRow(undefined) }
-        }
-        onCleanup(() => { revision++; clearTimeout(timer) })
-        onCleanup(ctx.data.on("rpc.opencode-queue.changed", ({ data }) => {
-          if (data.sessionID !== sessionID || timer) return
-          timer = setTimeout(() => { timer = undefined; void refresh() }, 25)
-        }))
-        onCleanup(ctx.data.on("server.connected", refresh))
-        onCleanup(ctx.data.on("plugin.updated", refresh))
-        void refresh()
-      })
       async function open() {
         try { await ctx.client.session.command({ sessionID: props.sessionID, name: "queue:list", text: "" }) }
         catch (error) { failed(error) }
@@ -52,22 +26,24 @@ export function registerRow(ctx: Plugin.Context, rpc: Queue, failed: (error: unk
       // Older OpenCode versions skip JSX compilation inside node_modules.
       return jsx("box", {
         get visible() { return !!row() },
-        marginBottom: 1, border: ["left"], borderStyle: "heavy", paddingX: 2, paddingY: 1, flexDirection: "row",
+        marginBottom: 1, border: ["left"], borderStyle: "heavy", paddingX: 2, paddingY: 1,
         get borderColor() { return ctx.theme.border.base },
         get backgroundColor() { return hover() ? ctx.theme.decrease(ctx.theme.background.raised.base) : ctx.theme.background.raised.base },
         onMouseOver: () => setHover(true), onMouseOut: () => setHover(false), onMouseUp: open,
-        children: [
-          jsx("text", {
-            wrapMode: "none", truncate: true, flexShrink: 0, maxWidth: "100%",
-            get fg() { return ctx.theme.text.base },
-            get children() { return row()?.status },
-          } satisfies TextProps),
-          jsx("text", {
-            wrapMode: "none", truncate: true, flexShrink: 1, minWidth: 0,
-            get fg() { return ctx.theme.text.muted },
-            get children() { return ` · ${row()?.text ?? ""}` },
-          } satisfies TextProps),
-        ],
+        get children() {
+          const current = row()
+          if (!current) return []
+          const { status, text, error } = current
+          const line = { wrapMode: "none", truncate: true } as const
+          return [
+            // A box rejects strings, even an empty status.
+            jsx("box", { flexDirection: "row", children: [
+              !!status && jsx("text", { ...line, flexShrink: 0, maxWidth: "100%", fg: ctx.theme.text.base, children: status } satisfies TextProps),
+              jsx("text", { ...line, flexShrink: 1, minWidth: 0, fg: ctx.theme.text.muted, children: status ? ` · ${text}` : text } satisfies TextProps),
+            ] }),
+            error && jsx("text", { fg: ctx.theme.text.feedback.error.base, wrapMode: "word", children: error } satisfies TextProps),
+          ]
+        },
       } satisfies BoxProps)
     },
   })

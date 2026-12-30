@@ -35,6 +35,7 @@ async function createEngine(contextFor: (directory?: string) => Plugin.Context, 
     async get(sessionID) {
       const session = await contextFor().session.get({ sessionID })
       return { id: session.id, directory: join(session.location.directory, session.subpath ?? ""), outcome: session.outcome,
+        ...(session.parentID ? { parentID: session.parentID } : {}),
         ...(session.agent && session.model ? { selection: { agent: session.agent, model: session.model } } : {}) }
     },
     async select(sessionID, selection) {
@@ -135,9 +136,8 @@ export default Plugin.define({
     try {
       const display = queueDisplay(ctx.options) ?? "sidebar"
       const registration = await ctx.rpc.register(QueueRpc, {
-        display: async () => ({ display }),
-        snapshot: async ({ sessionID }) => ({ ...await engine.snapshot(sessionID), sidebar: display === "sidebar" }),
-        summary: ({ sessionID, queuedID, sidebar }) => engine.summary(sessionID, queuedID, sidebar),
+        snapshot: ({ sessionID }) => engine.snapshot(sessionID),
+        summary: async ({ sessionID }) => ({ display, ...await engine.summary(sessionID) }),
         async submit(input, context) {
           try { return (await engine.submit(input)).snapshot }
           catch (error) { return context.error("queue.invalid", error instanceof Error ? error.message : String(error), {}) }
@@ -159,7 +159,7 @@ export default Plugin.define({
         for (const name of Object.keys(commands) as Command[]) editor.add({ name, description: commands[name], async execute({ sessionID, prompt }) {
           const session = await ctx.session.get({ sessionID })
           if (!session.agent || !session.model) throw new Error("Select an agent and model before using queue commands")
-          const { snapshot, list, queuedID } = await engine.submit({ sessionID, requestID: randomUUID(),
+          const { snapshot, list } = await engine.submit({ sessionID, requestID: randomUUID(),
             selection: { agent: session.agent, model: encodeModel(session.model) }, prompt: encodePrompt(offsetPrompt(prompt, name)) }, name)
           const { status, state, entries: items } = summarize(snapshot)
           const entries = list ? items.map(({ text, selection, delay, dueAt }) => {
@@ -173,8 +173,7 @@ export default Plugin.define({
             ...(snapshot.error ? { error: snapshot.error } : {}) } : undefined
           const message = [status, snapshot.error, ...entries.map(({ text, model, timing }, i) =>
             `${i + 1}. ${timing ? `⏱ ${timing} · ` : ""}${text} · ${model}`)].filter(Boolean).join("\n")
-          await registration.events.emit("report", { sessionID, message, list, ...(view ? { view } : {}),
-            ...(queuedID && !snapshot.busy && !snapshot.sending.length ? { queuedID } : {}) })
+          await registration.events.emit("report", { sessionID, message, list, ...(view ? { view } : {}) })
         } })
       })
       cleanups.push(() => command.dispose())

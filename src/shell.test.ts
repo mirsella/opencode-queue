@@ -67,3 +67,22 @@ test("cancellation drains the log and kills descendants even if the shell exits 
     await Promise.allSettled([running, ready])
   }
 })
+
+test("cancellation lets descendants with redirected output clean up", { timeout: 10_000, skip: process.platform === "win32" }, async () => {
+  const controller = new AbortController(), watcher = new AbortController()
+  const seen = async (name: string) => {
+    for await (const event of watch(root, { signal: watcher.signal })) if (event.filename === name) return
+  }
+  const started = seen("grace-ready"), cleaned = seen("grace-cleaned")
+  const script = "const fs = require('fs'); process.on('SIGTERM', () => setTimeout(() => { fs.writeFileSync('grace-cleaned', ''); process.exit() }, 300)); setInterval(() => {}, 1000); fs.writeFileSync('grace-ready', '')"
+  const running = shell(`${command(script)} > /dev/null 2>&1; true`, root, "grace", controller.signal)
+  try {
+    await Promise.race([started, running.then((result) => assert.fail(result.text))])
+    controller.abort()
+    assert.equal((await running).exit, null)
+    await cleaned
+  } finally {
+    controller.abort(); watcher.abort()
+    await Promise.allSettled([running, started, cleaned])
+  }
+})

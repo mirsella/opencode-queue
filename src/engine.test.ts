@@ -205,33 +205,24 @@ test("native list feedback follows parsed commands and treats attachment-only in
     for (const attachments of [{ files: [{ uri: "file:///image.png" }] }, { agents: [{ name: "build" }] }, { skills: [{ id: "review" }] }]) {
       const result = await f.engine.submit(f.input("", A, { prompt: { text: "", ...attachments } }), "queue")
       assert.equal(result.list, false)
-      assert.equal(result.queuedID, result.snapshot.items.at(-1)?.id)
     }
     assert.equal((await f.engine.snapshot("one")).items.length, 3)
     assert.equal(f.sent.length, 0)
   } finally { await f.engine.dispose() }
 })
 
-test("composer summaries bound the next preview and expose only a pending idle selection", async () => {
+test("summaries shorten entries and leave their attachments out", async () => {
   const f = fixture()
   try {
     await f.submit("/queue:stop")
-    await f.submit("/queue:in 2h later")
-    const { queuedID } = await f.engine.submit(f.input("1h first\nscheduled", B), "queue:in")
-    assert.deepEqual(await f.engine.summary("one", queuedID), {
-      waiting: 0, scheduled: 2, stopped: true, gate: "interrupted", text: "first scheduled", idleSelection: B,
-    })
+    await f.submit("/queue:in 2h first\nscheduled")
     await f.submit("/queue", A, { prompt: { text: "/queue", files: [{ uri: "data:text/plain," + "x".repeat(100_000) }] } })
-    assert.deepEqual(await f.engine.summary("one"), {
-      waiting: 1, scheduled: 2, stopped: true, gate: "interrupted", text: "[attachments]",
-    })
     await f.submit("/queue:front " + "y".repeat(10_000))
-    assert.equal((await f.engine.summary("one")).text, "y".repeat(511) + "…")
-    await f.engine.observe("one", "started")
-    assert.equal((await f.engine.summary("one", queuedID)).idleSelection, undefined)
-    await f.submit("/queue:clear")
-    await f.engine.observe("one", "succeeded")
-    assert.equal((await f.engine.summary("one", queuedID)).idleSelection, undefined)
+    const { entries: [long, files, scheduled], ...summary } = await f.engine.summary("one")
+    assert.deepEqual(summary, { state: "paused", status: "2 waiting · 1 scheduled · paused", waiting: 2, scheduled: 1, sending: [] })
+    assert.deepEqual([long, files], [{ text: "y".repeat(511) + "…" }, { text: "[attachments]" }])
+    assert.equal(scheduled?.text, "first scheduled")
+    assert.ok(scheduled.dueAt)
   } finally { await f.engine.dispose() }
 })
 
@@ -808,10 +799,11 @@ test("deleting a session during lookup cannot resurrect its queue", async () => 
   await f.engine.dispose()
 })
 
-test("only commands that submit a prompt wait for an execution", async () => {
+for (const subagent of [false, true]) test(`only commands that submit a ${subagent ? "subagent" : "session"} prompt wait for an execution`, async () => {
   const f = fixture(), send = f.host.send
+  f.sessions.set("child", { ...f.sessions.get("one")!, id: "child", parentID: "one" })
   f.host.send = async (id, item, signal) => {
-    if (item.kind === "command" && item.command === "review") f.engine.prompted(id)
+    if (item.kind === "command" && item.command === "review") await f.engine.prompted(subagent ? "child" : id)
     await send(id, item, signal)
   }
   try {
@@ -834,7 +826,7 @@ test("only commands that submit a prompt wait for an execution", async () => {
 test("a command that finishes during dispatch does not reopen a completed execution", async () => {
   const f = fixture()
   f.host.send = async (id) => {
-    f.engine.prompted(id)
+    await f.engine.prompted(id)
     await f.engine.observe(id, "started")
     f.engine.completed(id, "stop")
     await f.engine.observe(id, "succeeded")
@@ -1019,8 +1011,7 @@ test("native queue:now shells preserve the running model until the shell can run
     await f.engine.checkpoint("one", A)
     const session = f.sessions.get("one")!
     session.selection = B
-    const { queuedID, snapshot } = await f.engine.submit(f.input("!pwd", B), "queue:now")
-    assert.equal(queuedID, snapshot.items[0]?.id)
+    await f.engine.submit(f.input("!pwd", B), "queue:now")
     assert.deepEqual(session.selection, A)
     assert.equal(f.sent.length, 0)
     f.engine.completed("one", "stop")
@@ -1039,12 +1030,10 @@ test("native scheduling during a shell restores its selection without a model ch
     await entered.promise
     const session = f.sessions.get("one")!
     session.selection = B
-    const { queuedID } = await f.engine.submit(f.input("1h later", B), "queue:in")
+    await f.engine.submit(f.input("1h later", B), "queue:in")
     assert.deepEqual(session.selection, A)
-    const summary = await f.engine.summary("one", queuedID)
-    assert.equal(summary.waiting, 0)
-    assert.equal(summary.text, "later")
-    assert.equal(summary.idleSelection, undefined)
+    const summary = await f.engine.summary("one")
+    assert.deepEqual([summary.waiting, summary.scheduled, summary.sending], [0, 1, ["!pwd"]])
     held.resolve(); await f.engine.settled()
     assert.deepEqual(session.selection, A)
     assert.deepEqual((await f.engine.snapshot("one")).scheduled[0]?.selection, B)

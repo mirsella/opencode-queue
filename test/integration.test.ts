@@ -134,7 +134,7 @@ before(async () => {
     agents: { plan: { model: "queue-test/b#high" } },
     providers: { "queue-test": { package: "@ai-sdk/openai-compatible", settings: { baseURL: `http://127.0.0.1:${mockPort}/v1`, apiKey: "integration-test" },
       models: Object.fromEntries(["a", "b"].map((id) => [id, { name: `Queue test ${id}`, capabilities: { tools: true }, limit: { context: 128_000, output: 2_048 }, variants: ["xhigh", "high"].map((variant) => ({ id: variant, headers: { "x-queue-variant": variant } })) }])) } },
-    commands: { "test-review": { template: "[queue-test:review] $ARGUMENTS" } },
+    commands: { "test-review": { template: "[queue-test:review] $ARGUMENTS" }, "test-subagent": { template: "[queue-test:subagent]", agent: "general" } },
   }))
   await startServer()
 }, { timeout: 60_000 })
@@ -271,6 +271,23 @@ test("replaying a command without a model turn releases the next entry", { timeo
     (event.data as any).sessionID === sessionID && (event.data as any).list))
   reply(next); await terminal(sessionID, start)
   assert.equal((await queue.snapshot({ sessionID })).items.length, 0)
+})
+
+test("a queued subagent command holds the next entry until its result has been handled", { timeout: 30_000 }, async () => {
+  const sessionID = await create()
+  await submit(sessionID, "/queue:stop")
+  await submit(sessionID, "/queue /test-subagent")
+  await submit(sessionID, "/queue [queue-test:after-subagent]")
+  const start = requests.length
+  await submit(sessionID, "/queue:start")
+  const child = await request("subagent", start)
+  reply(child)
+  const result = await wait(() => requests.slice(start).find((item) => item !== child), "subagent result")
+  assert.notEqual(result.label, "after-subagent")
+  assert.equal((await queue.snapshot({ sessionID })).items.length, 1)
+  reply(result)
+  const next = await request("after-subagent", start), end = events.length
+  reply(next); await terminal(sessionID, end)
 })
 
 test("queued custom commands, missing-command fallback, shells, carries and pause controls use native v2 sessions", { timeout: 30_000 }, async () => {
@@ -453,10 +470,8 @@ test("queue edits keep inherited files, can become shells, and report invalid ta
   const id = await create(), uri = `data:text/plain;base64,${Buffer.from("edited attachment").toString("base64")}`
   await submit(id, "/queue:stop")
   await submit(id, "/queue [queue-test:edit-file]", A, [{ uri }])
-  const summary = await queue.summary({ sessionID: id })
-  assert.deepEqual(summary, { waiting: 1, scheduled: 0, stopped: true, gate: "interrupted", text: "[queue-test:edit-file]" })
-  const { sidebar } = await queue.summary({ sessionID: id, sidebar: true })
-  assert.deepEqual(sidebar, { status: "1 waiting · paused", sending: [], entries: [{ text: "[queue-test:edit-file]" }] })
+  assert.deepEqual(await queue.summary({ sessionID: id }), { display: "sidebar", state: "paused", status: "1 waiting · paused",
+    waiting: 1, scheduled: 0, sending: [], entries: [{ text: "[queue-test:edit-file]" }] })
   await client.session.command({ sessionID: id, name: "queue:edit", text: "[queue-test:edit-file-text] " })
   let saved = await queue.snapshot({ sessionID: id })
   assert.equal(saved.items[0]?.prompt.text, "[queue-test:edit-file-text]")
@@ -501,6 +516,9 @@ async function launchTui(id: string, cols: number) {
     kill("SIGTERM")
     try { await closed } finally { clearTimeout(timer) }
   }
+  // Enter does nothing until the composer has loaded its agent and model.
+  try { await wait(() => plain().includes("Queue test a") ? true : undefined, "TUI ready") }
+  catch (error) { await close(); throw new Error(`TUI did not start\n${plain().slice(-2000)}`, { cause: error }) }
   return { ui, plain, close }
 }
 
@@ -535,12 +553,10 @@ for (const row of [true, false]) test(`native TUI queues privately and lists ent
     })
   }
   try {
-    await wait(() => plain().includes("ctrl+p") ? true : undefined, "TUI ready")
     ui.stdin!.write("/queue:stop ")
     await wait(() => plain().includes("/queue:stop") ? true : undefined, "native pause command input")
     ui.stdin!.write(submitInput)
     await snapshot((value) => value.stopped)
-    const start = events.length
     ui.stdin!.write("\x14") // Ctrl+T selects xhigh for the queued entry.
     await wait(() => plain().includes("xhigh") ? true : undefined, "picked variant")
     ui.stdin!.write("/queue [queue-test:tui]")
@@ -551,13 +567,11 @@ for (const row of [true, false]) test(`native TUI queues privately and lists ent
     assert.equal(saved.items[0]?.prompt.text, "[queue-test:tui]")
     assert.equal(saved.items[0]?.selection?.model.id, "a")
     assert.equal(saved.items[0]?.selection?.model.variant, "xhigh")
-    await wait(() => events.slice(start).find((event) => event.type === "session.model.selected" &&
-      event.data.sessionID === id && event.data.previous?.variant === "xhigh" && event.data.model.variant === "default"), "restored variant")
     assert.ok(!JSON.stringify(await client.session.context({ sessionID: id })).includes("queue-test:tui"))
     const preview = "1 waiting · paused · [queue-test:tui]"
     if (row) await wait(() => plain().includes(preview) ? true : undefined, "live queue preview")
     assert.ok(!plain().includes("1. [queue-test:tui]"))
-    const agentStart = events.length, offset = plain().length
+    const offset = plain().length
     ui.stdin!.write("\x1b[Z") // Shift+Tab picks Plan and its configured model.
     await wait(() => /plan/i.test(plain().slice(offset)) ? true : undefined, "picked agent")
     ui.stdin!.write("/queue:in 1h [queue-test:later]")
@@ -565,10 +579,6 @@ for (const row of [true, false]) test(`native TUI queues privately and lists ent
     ui.stdin!.write(submitPrompt)
     await snapshot((value) => value.scheduled.length === 1)
     assert.deepEqual((await queue.snapshot({ sessionID: id })).scheduled[0]?.selection, B)
-    await wait(() => events.slice(agentStart).find((event) => event.type === "session.agent.selected" &&
-      event.data.sessionID === id && event.data.previous === "plan" && event.data.agent === "build"), "restored agent")
-    await wait(() => events.slice(agentStart).find((event) => event.type === "session.model.selected" &&
-      event.data.sessionID === id && event.data.model.id === "a" && event.data.model.variant === "default"), "restored agent's model")
     ui.stdin!.write("/queue:list ")
     await wait(() => plain().includes("/queue:list") ? true : undefined, "native list command input")
     ui.stdin!.write(submitInput)
@@ -577,7 +587,8 @@ for (const row of [true, false]) test(`native TUI queues privately and lists ent
     assert.ok(plain().includes("1. [queue-test:tui]"))
     assert.ok(plain().includes("Scheduled · 1"))
     assert.ok(plain().includes("2. [queue-test:later]"))
-    assert.equal((await client.session.get({ sessionID: id })).model?.variant, "default")
+    const { agent, model } = await client.session.get({ sessionID: id })
+    assert.deepEqual({ agent, model }, B, "an idle session keeps the picked agent and model")
     assert.equal(plain().includes(preview), row)
     assert.ok(!plain().includes("Ctrl+Q opens queue input"))
   } catch (error) { throw new Error(`${error instanceof Error ? error.message : JSON.stringify(error)}\n${log.slice(-2000)}\n${plain().slice(-2000)}`, { cause: error }) }
@@ -591,7 +602,6 @@ test("none hides both displays and leaves the queue dialog available", { timeout
   await submit(id, "/queue hidden prompt")
   const { ui, plain, close } = await launchTui(id, 160)
   try {
-    await wait(() => plain().includes("ctrl+p") ? true : undefined, "TUI ready")
     ui.stdin!.write("/queue:list ")
     await wait(() => plain().includes("/queue:list") ? true : undefined, "list input")
     assert.ok(!plain().includes("hidden prompt"))
@@ -615,14 +625,12 @@ test("the sidebar panel numbers entries, shows their timing and respects the plu
   } catch (error) { throw new Error(`${error instanceof Error ? error.message : JSON.stringify(error)}\n${plain().slice(-2000)}`, { cause: error }) }
   finally { await close() }
 
-  assert.equal((await queue.snapshot({ sessionID: id })).sidebar, true)
   const disabled = join(root, "sidebar-disabled"); await mkdir(disabled)
   await writeFile(join(disabled, "opencode.json"), JSON.stringify({ plugins: [{ package: plugin, options: { sidebar: { enabled: false } } }, join(root, "helper")] }))
   await waitForPlugins(disabled)
-  assert.equal((await client.rpc(QueueRpc).snapshot({ sessionID: id }, { location: { directory: disabled } })).sidebar, false)
-  assert.deepEqual(await client.rpc(QueueRpc).display({}, { location: { directory: disabled } }), { display: "none" })
+  assert.equal((await client.rpc(QueueRpc).summary({ sessionID: id }, { location: { directory: disabled } })).display, "none")
   const native = join(root, "native-display"); await mkdir(native)
   await writeFile(join(native, "opencode.json"), JSON.stringify({ plugins: [{ package: plugin, options: { display: "native" } }, join(root, "helper")] }))
   await waitForPlugins(native)
-  assert.deepEqual(await client.rpc(QueueRpc).display({}, { location: { directory: native } }), { display: "native" })
+  assert.equal((await client.rpc(QueueRpc).summary({ sessionID: id }, { location: { directory: native } })).display, "native")
 })

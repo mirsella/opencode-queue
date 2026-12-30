@@ -20,10 +20,18 @@ export async function shell(command: string, directory: string, id: string, sign
     signal.throwIfAborted()
     const child = spawn(command, { cwd: directory, shell: process.env.SHELL || true, detached: process.platform !== "win32", stdio: ["ignore", "pipe", "pipe"] })
     const output = file.createWriteStream()
+    // The process group can survive its leader.
+    const signalGroup = (signal: NodeJS.Signals | 0) => {
+      if (!child.pid) return false
+      try { return process.kill(-child.pid, signal) }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ESRCH") console.error("[opencode-queue] Failed to signal the shell's process group", error)
+        return false
+      }
+    }
     const kill = (force = false) => {
-      if (!child.pid) return
       if (process.platform === "win32") {
-        if (child.exitCode !== null || child.signalCode !== null) return
+        if (!child.pid || child.exitCode !== null || child.signalCode !== null) return
         // taskkill needs the wrapper alive to find its descendants.
         const taskkill = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "taskkill.exe")
         execFile(taskkill, ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true }, (error) => {
@@ -33,13 +41,13 @@ export async function shell(command: string, directory: string, id: string, sign
         })
         return
       }
-      // The process group can survive its leader.
-      try { process.kill(-child.pid, force ? "SIGKILL" : "SIGTERM") }
-      catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error }
+      return signalGroup(force ? "SIGKILL" : "SIGTERM")
     }
     const abort = () => {
       kill()
-      if (process.platform !== "win32") timer = setTimeout(() => { timer = undefined; kill(true) }, 3_000)
+      if (process.platform !== "win32") timer = setTimeout(() => {
+        if (kill(true)) console.error("[opencode-queue] Shell did not terminate after cancellation; sent SIGKILL")
+      }, 3_000)
     }
     signal.addEventListener("abort", abort, { once: true })
     if (signal.aborted) abort()
@@ -63,11 +71,9 @@ export async function shell(command: string, directory: string, id: string, sign
       throw error
     } finally {
       signal.removeEventListener("abort", abort)
-      if (timer) {
-        clearTimeout(timer)
-        // Descendants with redirected output can outlive both pipes.
-        kill(true)
-      }
+      // Descendants with redirected output can outlive the shell and its pipes.
+      // They keep the rest of the grace period to clean up.
+      if (timer && !signalGroup(0)) clearTimeout(timer)
     }
     const decoder = new StringDecoder("utf8")
     const text = [`$ ${command}`, decoder.write(Buffer.concat(preview)) + (bytes > previewLimit ? "" : decoder.end()), ...(bytes > previewLimit ? [`Full output: ${outputPath}`] : []), signal.aborted ? "Command cancelled" : `Exit code: ${exit}`].join("\n")

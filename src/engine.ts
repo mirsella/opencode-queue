@@ -3,7 +3,7 @@ import { parse, type Parsed } from "./parser.js"
 import { summarize } from "./summary.js"
 import { type Command, type Entry, type Input, type Notification, type Prompt, type Scheduled, type Selection, type Snapshot } from "./types.js"
 
-export type Session = { id: string; selection?: Selection; directory: string; outcome?: "succeeded" | "failed" | "interrupted" }
+export type Session = { id: string; parentID?: string; selection?: Selection; directory: string; outcome?: "succeeded" | "failed" | "interrupted" }
 export interface Host {
   get(sessionID: string): Promise<Session>
   select(sessionID: string, selection: Selection): Promise<void>
@@ -89,34 +89,24 @@ export class QueueEngine {
       sending: state.flight ? [state.flight.id] : [], handoff: !!state.handoff, ...(state.error ? { error: state.error } : {}) }
   }
 
-  // The composer needs one line of text, never the queued attachments. For a
-  // native submission, also verify the entry is still pending in an idle session.
-  async summary(id: string, queuedID?: string, includeSidebar = false) {
+  // What the displays need: one line per entry, never the queued attachments.
+  async summary(id: string) {
     await this.writes
-    const { flight, busy, gate, error } = this.state(id)
+    const { flight, gate, error } = this.state(id)
     const { items, scheduled = [], stopped } = this.store.sessions[id] ?? empty()
-    const waiting = items.filter((item) => item.id !== flight?.id)
-    const next = waiting[0] ?? (scheduled.length ? scheduled.reduce((a, b) => a.dueAt <= b.dueAt ? a : b) : undefined)
+    const summary = summarize({ items, scheduled, stopped, gate, sending: flight ? [flight.id] : [] })
     const preview = (value: string) => {
       const line = value.replace(/\s+/g, " ")
       return line.length > 512 ? line.slice(0, 511).toWellFormed() + "…" : line
     }
-    const text = !next ? "" : next.kind === "carry" ? "Fresh session" : preview(next.prompt.text) || "[attachments]"
-    const queued = queuedID && !busy && !flight
-      ? waiting.find((item) => item.id === queuedID) ?? scheduled.find((item) => item.id === queuedID) : undefined
-    const panel = includeSidebar && (items.length || scheduled.length || stopped || error)
-      ? summarize({ items, scheduled, stopped, gate, sending: flight ? [flight.id] : [] }) : undefined
-    return { waiting: waiting.length, scheduled: scheduled.length, stopped, gate, text,
-      ...(panel ? { sidebar: {
-        status: panel.status, ...(error ? { error } : {}), sending: panel.sending.map(preview),
-        entries: panel.entries.map(({ text, delay, dueAt }) => ({
-          text: preview(text), ...(delay !== undefined ? { delay } : {}), ...(dueAt !== undefined ? { dueAt } : {}),
-        })),
-      } } : {}),
-      ...(queued?.selection ? { idleSelection: structuredClone(queued.selection) } : {}) }
+    return { ...summary, ...(error ? { error } : {}), sending: summary.sending.map(preview),
+      // RPC output cannot hold undefined values.
+      entries: summary.entries.map(({ text, delay, dueAt }) => ({
+        text: preview(text), ...(delay !== undefined ? { delay } : {}), ...(dueAt !== undefined ? { dueAt } : {}),
+      })) }
   }
 
-  submit(input: Input, command?: Command): Promise<{ snapshot: Snapshot; list: boolean; queuedID?: string }> {
+  submit(input: Input, command?: Command): Promise<{ snapshot: Snapshot; list: boolean }> {
     // Serialize arrival order, including model/command lookups. Stop and abort revoke
     // an in-flight authorization immediately, before its disk write queues.
     const op = parse(input.prompt, command)
@@ -126,8 +116,8 @@ export class QueueEngine {
       if (op.control === "queue:abort" || state.flight?.kind !== "shell") state.controller?.abort()
     }
     const operation = (this.inputs.get(input.sessionID) ?? Promise.resolve()).then(async () => {
-      const queuedID = await this.submitInner(input, op, command !== undefined)
-      return { snapshot: await this.snapshot(input.sessionID), list: "control" in op && op.control === "queue:list", queuedID }
+      await this.submitInner(input, op, command !== undefined)
+      return { snapshot: await this.snapshot(input.sessionID), list: "control" in op && op.control === "queue:list" }
     })
     const tail = operation.catch(() => {})
     this.inputs.set(input.sessionID, tail)
@@ -135,7 +125,7 @@ export class QueueEngine {
     return operation
   }
 
-  private async submitInner(input: Input, op: Parsed, native: boolean): Promise<string | undefined> {
+  private async submitInner(input: Input, op: Parsed, native: boolean): Promise<void> {
     if (this.closed) throw new Error("Queue service is disposed")
     const id = input.sessionID
     const state = this.state(id)
@@ -198,11 +188,11 @@ export class QueueEngine {
     const entry = { ...queued, id: messageID(input.requestID), selection: structuredClone(input.selection) }
     if (schedule && entry.kind === "carry") throw new Error("Fresh-session boundaries cannot be scheduled")
     const immediate = !schedule && entry.kind !== "shell" && delivery !== "queue"
-    const queuedID = native && !immediate ? entry.id : undefined
-    // The composer commits its picker selection before running a slash command.
+    // The composer commits its picked agent and model before running a slash
+    // command. They belong to the queued entry, so restore those of running work.
     // Shells also hold the session busy, but never reach a model checkpoint.
     const active = state.executionSelection ?? (state.flight?.kind === "shell" ? state.flight.selection : undefined)
-    if (queuedID && state.busy && active && equal(session.selection, input.selection) && !equal(active, input.selection)) {
+    if (native && !immediate && state.busy && active && equal(session.selection, input.selection) && !equal(active, input.selection)) {
       await this.host.select(id, active)
     }
     // Clock-derived deadlines are excluded so retries have the same receipt.
@@ -229,7 +219,7 @@ export class QueueEngine {
     if (schedule && schedule.control !== "queue:after") {
       if (fresh) { this.arm(id); this.kick(id) }
       this.changed(id)
-      return queuedID
+      return
     }
     if (fresh) {
       const saved = this.store.sessions[id]!
@@ -239,7 +229,6 @@ export class QueueEngine {
       if (!state.busy && session.outcome === "interrupted" && saved.items.length > 1 && (schedule || delivery !== "now")) state.gate = "interrupted"
     }
     this.changed(id); this.kick(id)
-    return queuedID
   }
 
   private receipt(saved: Saved, requestID: string, fingerprint: string, pending: Set<string>): boolean {
@@ -334,9 +323,13 @@ export class QueueEngine {
     this.kick(id)
   }
 
-  prompted(id: string) {
-    const state = this.runtime.get(id)
-    if (state?.flight?.kind === "command") state.commandPrompt = true
+  // Called before a prompt is admitted. A subagent command prompts a child
+  // session, whose result starts the parent's turn later.
+  async prompted(id: string) {
+    if (![...this.runtime.values()].some((state) => state.flight?.kind === "command")) return
+    const { parentID } = await this.host.get(id)
+    for (const state of [this.runtime.get(id), parentID && this.runtime.get(parentID)])
+      if (state && state.flight?.kind === "command") state.commandPrompt = true
   }
 
   // Called before each primary model request. Hold the old step until its
@@ -456,8 +449,8 @@ export class QueueEngine {
       if (!await this.selection(id, item, generation)) return
       if (!(this.store.sessions[id]?.items.some((value) => value.id === item.id))) return
       // Commands such as /queue:list finish without starting an execution.
-      // Template commands submit a prompt before send resolves, though the
-      // execution-started event can arrive later.
+      // Template and subagent commands submit a prompt before send resolves,
+      // though the execution-started event can arrive later.
       if (item.kind === "command") state.commandPrompt = false
       else { state.busy = true; state.gate = "waiting" }
       try { await this.host.send(id, structuredClone(item), state.controller.signal) }
